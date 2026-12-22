@@ -1,0 +1,10 @@
+{
+  "extName": {
+    "message": "Impor Cookie Muse2API",
+    "description": "Nama ekstensi"
+  },
+  "extDesc": {
+    "message": "Impor cookie login muse.ai dari browser ke layanan muse2api dalam satu klik. Tanpa Python atau terminal.",
+    "description": "Deskripsi ekstensi"
+  }
+}

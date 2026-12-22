@@ -1337,8 +1337,10 @@ def handle_login(chat_id: int, msg_id: int | None, arg: str):
 
 def _translate_muse_error(err: str) -> str:
     s = str(err or "").strip()
-    if re.search(r"没有可用账号|没有可用的生成账号", s):
+    if re.search(r"没有可用账号|没有可用的生成账号|no\s+available\s+account", s, re.I):
         return "Belum ada akun muse.ai di sesi Anda. Silakan buka menu 🔐 Login Akun (OTP) untuk login terlebih dahulu."
+    if re.search(r"等待空闲账号超时|all\s+accounts.*busy", s, re.I):
+        return "Semua akun pada sesi Anda sedang sibuk dipakai tugas lain. Tunggu sebentar lalu coba lagi."
     if re.search(
         r"国家/地区暂不支持|不支持视频生成|country.*not\s+(?:available|supported)|"
         r"region.*not\s+(?:available|supported)|(?:negara|wilayah).*(?:tidak|belum)\s*(?:didukung|tersedia)|"
@@ -1350,13 +1352,13 @@ def _translate_muse_error(err: str) -> str:
             "Wilayah/negara IP server saat ini belum didukung oleh fitur video muse.ai.\n"
             "Solusi: ganti ke VPN US yang aktif atau pasang proxy negara yang didukung."
         )
-    if re.search(r"等待生成超时|未出现新的生成结果|timeout", s, re.I):
+    if re.search(r"等待生成超时|未出现新的生成结果|timed\s*out|timeout", s, re.I):
         return f"Waktu tunggu pembuatan video habis (timeout) sebelum video selesai dirender. Coba ulangi lagi.\nDetail: {s}"
-    if re.search(r"额度已耗尽|quota|limit reached", s, re.I):
+    if re.search(r"额度已耗尽|额度不足|quota|limit reached|out of credits", s, re.I):
         return f"Kuota video/media akun habis sementara.\nDetail: {s}"
-    if re.search(r"暂时不可用|过载|503|busy", s, re.I):
+    if re.search(r"暂时不可用|过载|503|busy|unavailable", s, re.I):
         return "Server media muse.ai sedang sibuk/overload. Coba lagi beberapa saat."
-    if s.startswith("模型未生成媒体，仅返回文本:"):
+    if s.startswith("模型未生成媒体，仅返回文本:") or s.lower().startswith("model did not generate media, returned text only:"):
         detail = s.split(":", 1)[1].strip()
         return f"Model tidak menghasilkan media, hanya membalas teks:\n{detail}"
     return s

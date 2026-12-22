@@ -1,9 +1,7 @@
-# Independent queue and generation timeouts
+# Batas Waktu Antrean & Generasi Terpisah
 
-Image/video generation budgets start only after acquiring both a concurrency slot and an account. Initial slot/account waits and retry-account waits consume the separate queue budget, not generation time.
+Anggaran waktu pembuatan gambar/video baru mulai dihitung setelah tugas memperoleh slot konkurensi sekaligus akun aktif. Waktu tunggu slot awal maupun waktu tunggu retry akun memakai anggaran antrean terpisah, bukan jatah waktu generasi.
 
-The account-pool panel exposes the independent queue timeout. Authenticated `GET/PUT /admin/generation-queue` reads or saves `{ "queue_timeout": 3600 }` in `data/generation-queue.json`; `0` means unlimited waiting. A changed queue timeout applies to new jobs. Existing image/video generation-timeout settings remain unchanged.
+Panel Daftar Akun menyediakan pengaturan batas tunggu antrean tersebut. Endpoint `GET/PUT /admin/generation-queue` (dengan autentikasi) membaca atau menyimpan `{ "queue_timeout": 3600 }` ke `data/generation-queue.json`; nilai `0` berarti antre tanpa batas waktu. Perubahan berlaku untuk tugas baru tanpa mengubah batas timeout gambar/video yang ada.
 
-Task records retain account, attempt, original error, queue duration, generation-only elapsed time and total elapsed time. An original upstream failure is not overwritten when the retry deadline expires. Old task records retain their historical duration display.
-
-Video tasks are asynchronous. For images that may wait longer than an HTTP client timeout, use `/v1/images/tasks` and poll the existing task ID; do not resubmit merely because a polling request timed out.
+Catatan tugas menyimpan akun, percobaan, error asli, durasi antre, waktu generasi murni, serta total durasi. Tugas video berjalan asinkron; untuk gambar yang mungkin menunggu lebih lama dari timeout HTTP klien, gunakan `/v1/images/tasks` lalu lakukan polling pada ID tugas yang sudah ada.

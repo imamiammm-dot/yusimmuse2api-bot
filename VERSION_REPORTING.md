@@ -1,7 +1,7 @@
-# Installed version and explicit updates
+# Pelaporan Versi Terpasang & Pembaruan Eksplisit
 
-Version checks report installed `version.json` and local commit separately from the configured remote. They never download code, trigger a restart, mark an unverified install as current, or silently replace the local SHA with remote HEAD. Failed checks return an unknown state.
+Pengecekan versi melaporkan `version.json` terpasang dan commit lokal secara terpisah dari remote yang dikonfigurasi. Pengecekan ini hanya baca (*read-only*), tidak pernah mengunduh kode diam-diam, merestart layanan, atau menimpa SHA lokal.
 
-`MUSE2API_REPOSITORY` defaults to `czg86389-hub/muse2api`; `MUSE2API_REPO_REF` defaults to `main`. Fork deployments can override both. Build Docker images with `--build-arg BUILD_SHA=$(git rev-parse HEAD)` to embed immutable provenance, which takes precedence over an old persistent `.installed_sha` file. Set `MUSE2API_MANAGED_DEPLOYMENT=1` for image-managed deployments; in-container upgrades are then rejected and the UI directs updates through image builds.
+`MUSE2API_REPOSITORY` mengarah ke repository sumber dan `MUSE2API_REPO_REF` default-nya adalah `main` (keduanya dapat diubah melalui environment variable). Pada deploy berbasis Docker image, `MUSE2API_MANAGED_DEPLOYMENT=1` menonaktifkan upgrade di dalam kontainer agar pembaruan dilakukan lewat build image baru.
 
-Explicit source-install upgrades pin a verified full commit SHA, check Git command results, preserve `.env` and `data/`, and record the installed SHA only after success. They are rejected while tasks are active or queued. The legacy silent-update behavior is removed from both the status API and browser; a status refresh is read-only.
+Pembaruan eksplisit dari source mengunci commit SHA penuh yang terverifikasi, menjaga file `.env` dan folder `data/`, serta menolak dijalankan saat masih ada tugas aktif atau mengantre.

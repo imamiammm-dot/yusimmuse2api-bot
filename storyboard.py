@@ -222,6 +222,7 @@ def generate_storyboard_via_muse(
 
     sys_prompt = (
         "Kamu adalah penulis skenario dan sutradara serial video AI. "
+        "Gunakan Bahasa Indonesia sebagai bahasa utama, kecuali jika premis/arahan pengguna ditulis dalam bahasa Inggris atau bahasa lainnya maka ikuti bahasa input pengguna. "
         "Buatlah storyboard serial video yang alurnya runtut, sinematik, dan konsisten karakternya. "
         "Balas HANYA dalam format JSON valid tanpa penjelasan tambahan dengan struktur:\n"
         "{\n"
@@ -234,7 +235,7 @@ def generate_storyboard_via_muse(
         "}"
     )
     user_msg = (
-        f"Buatkan storyboard serial video {num_episodes} episode dalam bahasa Indonesia "
+        f"Buatkan storyboard serial video {num_episodes} episode (bahasa utama Indonesia, atau sesuaikan dengan bahasa input jika pengguna menulis dalam bahasa Inggris/lainnya) "
         f"(masing-masing berdurasi {duration} detik, rasio {aspect_ratio}) dari ide berikut:\n\n{premise.strip()}"
     )
     r = requests.post(

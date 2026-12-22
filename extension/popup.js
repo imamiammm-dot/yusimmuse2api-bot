@@ -16,8 +16,11 @@ const ESSENTIAL = ['hatch_sess'];
  * 新增中文文案时，请在 I18N_EN（整句，可含 {name} 占位符）或 I18N_EN_PATTERNS（服务端返回的含变量文案）里补上英文。 */
 const LANG_STORE = 'muse2api_lang';
 const LANG = (() => {
-  try { const v = localStorage.getItem(LANG_STORE); if (v === 'zh' || v === 'en') return v; } catch (e) {}
-  return /^zh\b/i.test(navigator.language || '') ? 'zh' : 'en';
+  try {
+    const v = localStorage.getItem(LANG_STORE);
+    if (v === 'id' || v === 'en' || v === 'zh') return v;
+  } catch (e) {}
+  return 'id';
 })();
 function setLang(v) {
   try { localStorage.setItem(LANG_STORE, v); } catch (e) {}
@@ -82,11 +85,66 @@ const I18N_EN_PATTERNS = [
   [/^缺少核心 cookie：(.*)，该账号可能无法生成$/s, 'Missing core cookies: $1; this account may not be able to generate'],
 ];
 
+const I18N_ID = {
+  'Muse2API Cookie 导入': 'Impor Cookie Muse2API',
+  '把当前浏览器里 muse.ai 的登录态，一键同步到你的 muse2api 服务。':
+    'Sinkronkan sesi login muse.ai dari browser ini ke layanan muse2api Anda dalam satu klik.',
+  '服务地址（BASE URL）': 'Alamat Layanan (BASE URL)',
+  '账号标签（可留空）': 'Label Akun (opsional)',
+  '例如 muse-main': 'mis. muse-utama',
+  '读取并导入': 'Baca & Impor',
+  '请先填服务地址': 'Isi alamat layanan (BASE URL) terlebih dahulu',
+  '请先填 API Key': 'Isi API Key terlebih dahulu',
+  '正在读取 muse.ai 的 Cookie…': 'Membaca cookie muse.ai…',
+  '无法确认当前窗口的 Cookie 存储区。请在已登录 Muse 的窗口中打开扩展，并确认已允许扩展在无痕/InPrivate 模式运行。':
+    'Tidak dapat mendeteksi penyimpanan cookie jendela ini. Buka ekstensi di jendela yang sudah login muse.ai (aktifkan izin Incognito jika memakai mode samaran).',
+  '正在读取当前{window}窗口的 muse.ai Cookie…': 'Membaca cookie muse.ai dari jendela {window} saat ini…',
+  '无痕/InPrivate': 'Incognito/InPrivate',
+  '普通': 'normal',
+  '\nCookie 来源：当前{window}窗口。导入仅保存登录态，请到管理页测试账号。':
+    '\nSumber cookie: jendela {window}. Impor hanya menyimpan sesi; uji akun melalui panel admin.',
+  '没读到 muse.ai 的 Cookie。\n请先在这个浏览器里打开并登录 https://muse.ai/ ，再回来点一次。':
+    'Tidak ada cookie muse.ai yang terbaca.\nBuka dan login dulu di https://muse.ai/ pada browser ini, lalu klik lagi.',
+  '读到 {n} 条 Cookie，但缺核心项：{missing}\n未读到登录会话，请检查当前浏览器的登录状态和扩展权限。':
+    'Terbaca {n} cookie, tetapi cookie inti kurang: {missing}\nPeriksa status login dan izin ekstensi.',
+  '读到 {n} 条 Cookie，正在上传到 {base} …': 'Terbaca {n} cookie, mengunggah ke {base} …',
+  'API Key 不对（服务返回 401）。\n请到管理页「账号池」页顶部复制正确的 API Key。':
+    'API Key salah (HTTP 401).\nSalin API Key yang benar dari bagian atas halaman "Daftar Akun" di panel admin.',
+  '导入失败：HTTP {status}\n{body}': 'Impor gagal: HTTP {status}\n{body}',
+  '(自动)': '(otomatis)',
+  '未知': 'tidak diketahui',
+  '✓ 导入成功\n账号标签：{label}\n账号 ID：{id}\nCookie 条数：{count}\n有效期到：{expires}\n':
+    '✓ Impor berhasil\nLabel akun: {label}\nID akun: {id}\nJumlah cookie: {count}\nBerlaku hingga: {expires}\n',
+  '\n注意：{warning}': '\nCatatan: {warning}',
+  '出错了：{msg}\n\n常见原因：\n· 服务地址填错或服务没启动\n· 这个地址不是 https（或证书不被信任）\n· 浏览器拦截了跨域请求':
+    'Terjadi kesalahan: {msg}\n\nPenyebab umum:\n· Alamat server salah atau layanan belum berjalan\n· Alamat bukan https atau sertifikat tidak tepercaya\n· Permintaan lintas-asal diblokir browser',
+  '未解析到任何 cookie，请检查格式': 'Tidak ada cookie yang terbaca; periksa format',
+  '缺少 Authorization: Bearer <key>': 'Header Authorization: Bearer <key> tidak ada',
+  'API key 无效': 'API Key tidak valid',
+};
+
+const I18N_ID_HTML = {
+  steps: '<b>Pastikan dua hal sebelum mulai:</b><br>\n'
+    + '    1. Anda sudah login ke <a href="https://muse.ai/" target="_blank"\n'
+    + '       style="color:#4f8cff">muse.ai</a> di <b>browser ini</b> (tampilan chat terlihat).<br>\n'
+    + '    2. Alamat layanan dan API Key di atas sudah diisi (bisa disalin dari panel admin muse2api).',
+  foot: 'Ekstensi ini hanya membaca cookie muse.ai memakai API <code>chrome.cookies</code>\n'
+    + '    (termasuk cookie <code>httpOnly</code>) lalu mengirimkannya ke server Anda sendiri.',
+};
+
+const I18N_ID_PATTERNS = [
+  [/^缺少核心 cookie：(.*)，该账号可能无法生成$/s, 'Cookie inti hilang: $1; akun ini mungkin gagal generate'],
+];
+
+const ACTIVE_EXT_MAP = LANG === 'id' ? I18N_ID : (LANG === 'en' ? I18N_EN : null);
+const ACTIVE_EXT_HTML = LANG === 'id' ? I18N_ID_HTML : (LANG === 'en' ? I18N_EN_HTML : null);
+const ACTIVE_EXT_PATTERNS = LANG === 'id' ? I18N_ID_PATTERNS : (LANG === 'en' ? I18N_EN_PATTERNS : []);
+
 function t(s, vars) {
   let out = s;
-  if (LANG === 'en' && typeof s === 'string') {
-    if (Object.prototype.hasOwnProperty.call(I18N_EN, s)) out = I18N_EN[s];
-    else for (const [re, rep] of I18N_EN_PATTERNS) if (re.test(s)) { out = s.replace(re, rep); break; }
+  if (ACTIVE_EXT_MAP && typeof s === 'string') {
+    if (Object.prototype.hasOwnProperty.call(ACTIVE_EXT_MAP, s)) out = ACTIVE_EXT_MAP[s];
+    else for (const [re, rep] of ACTIVE_EXT_PATTERNS) if (re.test(s)) { out = s.replace(re, rep); break; }
   }
   if (vars) out = out.replace(/\{(\w+)\}/g, (m, k) => (k in vars ? String(vars[k]) : m));
   return out;
@@ -94,11 +152,11 @@ function t(s, vars) {
 
 function applyLang() {
   $('langSel').value = LANG;
-  if (LANG !== 'en') return;
-  document.documentElement.lang = 'en';
+  if (!ACTIVE_EXT_MAP) return;
+  document.documentElement.lang = LANG;
   document.title = t(document.title);
   document.querySelectorAll('[data-i18n]').forEach((el) => {
-    const html = I18N_EN_HTML[el.dataset.i18n];
+    const html = ACTIVE_EXT_HTML[el.dataset.i18n];
     if (html) el.innerHTML = html;
   });
   document.querySelectorAll('[data-i18n-text]').forEach((el) => {
@@ -200,7 +258,7 @@ async function run() {
     if (missing.length) {
       log(t('读到 {n} 条 Cookie，但缺核心项：{missing}\n'
           + '未读到登录会话，请检查当前浏览器的登录状态和扩展权限。',
-          { n: names.length, missing: missing.join(LANG === 'en' ? ', ' : '、') }), 'warn');
+          { n: names.length, missing: missing.join(LANG === 'zh' ? '、' : ', ') }), 'warn');
       return;
     }
 

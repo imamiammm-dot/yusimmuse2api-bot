@@ -150,8 +150,8 @@ def probe_duration(media_path: str) -> float:
         return 0.0
 
 
-def transcribe_audio(audio_path: str, model_size: str = "base", language: str = "id") -> tuple[list[dict], float]:
-    """Transkrip audio menjadi daftar segmen ber-timestamp memakai faster-whisper lokal."""
+def transcribe_audio(audio_path: str, model_size: str = "base", language: str | None = None) -> tuple[list[dict], float]:
+    """Transkrip audio menjadi daftar segmen ber-timestamp memakai faster-whisper lokal (deteksi bahasa otomatis)."""
     import numpy as np
     from faster_whisper import WhisperModel
 
@@ -328,6 +328,7 @@ def create_project_from_audio(
     )
     sys_prompt = (
         "Kamu adalah sutradara film dokumenter & storytelling AI. "
+        "Gunakan Bahasa Indonesia sebagai bahasa utama, kecuali jika transkrip audio atau arahan pengguna memakai bahasa Inggris atau bahasa lainnya maka ikuti bahasa tersebut. "
         "Pengguna memiliki audio narasi cerita dan ingin video yang MENGEMBANGKAN cerita tersebut:\n"
         "1. Setiap blok narasi [i] WAJIB dibuatkan prompt visual ilustrasi yang sesuai ucapan narator.\n"
         "2. Pada blok tertentu di mana narator menyinggung suatu peristiwa, dialog, legenda, atau kisah menarik, "
