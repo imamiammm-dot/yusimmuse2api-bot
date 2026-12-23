@@ -21,6 +21,8 @@ import uuid
 import requests
 
 from config import CFG
+import video_merge
+import video_qc
 
 SB_DIR = os.path.join(CFG.data_dir, "storyboards")
 SB_ASSETS_DIR = os.path.join(SB_DIR, "assets")
@@ -491,76 +493,71 @@ def build_episode_payload(sb: dict, ep_num: int, transition_override: str | None
     return payload
 
 
-def merge_episodes_ffmpeg(sb_id: str) -> tuple[str, int]:
-    """Gabungkan semua episode yang sudah selesai menjadi 1 file MP4 utuh."""
-    sb = get_storyboard(sb_id)
-    if not sb:
-        raise ValueError("Storyboard tidak ditemukan.")
-    if not shutil.which("ffmpeg"):
-        raise RuntimeError("ffmpeg tidak ditemukan di sistem.")
-
-    files: list[str] = []
+def _completed_episode_items(sb: dict) -> list[dict]:
+    items: list[dict] = []
     for ep in sorted(sb.get("episodes") or [], key=lambda x: x.get("num", 0)):
         fn = ep.get("media_filename") or ""
         p = os.path.join(CFG.media_dir, fn) if fn else ""
         if p and os.path.isfile(p):
-            files.append(p)
+            items.append({
+                "num": ep.get("num"),
+                "label": f"Ep {ep.get('num')} ({str(ep.get('title') or '')[:20]})",
+                "path": p,
+                "expected_text": f"{ep.get('title') or ''}. {ep.get('prompt') or ''}",
+            })
+    return items
+
+
+def audit_storyboard_clips(
+    sb_id: str,
+    run_speech_audit: bool = False,
+    api_base: str = "",
+    auth_headers: dict | None = None,
+    progress_cb=None,
+) -> dict:
+    """Audit kualitas teknis (glitch/freeze/black/silence/volume) & opsional dialog episode storyboard."""
+    sb = get_storyboard(sb_id)
+    if not sb:
+        raise ValueError("Storyboard tidak ditemukan.")
+    items = _completed_episode_items(sb)
+    if not items:
+        raise ValueError("Belum ada episode yang selesai dirender untuk diaudit.")
+    return video_qc.audit_sequence(
+        items,
+        run_speech_audit=run_speech_audit,
+        api_base=api_base,
+        auth_headers=auth_headers,
+        progress_cb=progress_cb,
+    )
+
+
+def merge_episodes_ffmpeg(
+    sb_id: str,
+    transition_style: str | None = None,
+    trim_bounds: list[tuple[float, float] | None] | None = None,
+    progress_cb=None,
+) -> tuple[str, int]:
+    """Gabungkan semua episode yang sudah selesai dengan auto-trim, audio mastering & transisi."""
+    sb = get_storyboard(sb_id)
+    if not sb:
+        raise ValueError("Storyboard tidak ditemukan.")
+
+    items = _completed_episode_items(sb)
+    files = [it["path"] for it in items]
     if len(files) < 2:
         raise ValueError("Minimal perlu 2 episode yang sudah selesai dirender untuk digabungkan.")
 
     ensure_dirs()
     out_path = os.path.join(SB_MERGED_DIR, f"{sb_id}_full.mp4")
-    tmp_dir = tempfile.mkdtemp(prefix="sb_merge_")
-    list_file = os.path.join(tmp_dir, "list.txt")
-    try:
-        with open(list_file, "w", encoding="utf-8") as f:
-            for p in files:
-                esc = p.replace("'", "'\\''")
-                f.write(f"file '{esc}'\n")
-        # Coba stream-copy cepat dulu; jika codec/resolusi beda, re-encode seragam
-        r = subprocess.run(
-            ["ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", list_file, "-c", "copy", "-movflags", "+faststart", out_path],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            timeout=180,
-            check=False,
-        )
-        if r.returncode != 0 or not os.path.isfile(out_path) or os.path.getsize(out_path) == 0:
-            inputs = []
-            for p in files:
-                inputs.extend(["-i", p])
-            filter_in = "".join(f"[{i}:v:0][{i}:a:0]" for i in range(len(files)))
-            r2 = subprocess.run(
-                [
-                    "ffmpeg", "-y", *inputs,
-                    "-filter_complex", f"{filter_in}concat=n={len(files)}:v=1:a=1[v][a]",
-                    "-map", "[v]", "-map", "[a]",
-                    "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
-                    "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart",
-                    out_path,
-                ],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                timeout=300,
-                check=False,
-            )
-            if r2.returncode != 0 or not os.path.isfile(out_path):
-                # Fallback tanpa audio (jika salah satu klip tidak punya track audio)
-                v_in = "".join(f"[{i}:v:0]" for i in range(len(files)))
-                r3 = subprocess.run(
-                    [
-                        "ffmpeg", "-y", *inputs,
-                        "-filter_complex", f"{v_in}concat=n={len(files)}:v=1:a=0[v]",
-                        "-map", "[v]",
-                        "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
-                        "-movflags", "+faststart",
-                        out_path,
-                    ],
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    timeout=300,
-                    check=True,
-                )
-        return out_path, len(files)
-    finally:
-        shutil.rmtree(tmp_dir, ignore_errors=True)
+    style = (transition_style or sb.get("edit_transition") or "crossfade").strip().lower()
+    count = video_merge.merge_clips_uniform(
+        files,
+        out_path,
+        aspect_ratio=sb.get("aspect_ratio") or "",
+        transition_style=style,
+        trim_bounds=trim_bounds,
+        master_audio=True,
+        normalize_audio=True,
+        progress_cb=progress_cb,
+    )
+    return out_path, count

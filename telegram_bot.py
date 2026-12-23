@@ -40,6 +40,8 @@ import bot_access
 import gdrive_sync
 import narration_studio
 import storyboard
+import video_merge
+import video_qc
 import vpn_ovpn
 
 BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
@@ -180,7 +182,13 @@ def _session_state(chat_id: int) -> dict:
             loaded = bot_access.load_user_session(sid)
             sess = {
                 "chat_history": list(loaded.get("chat_history") or []),
-                "video_opts": dict(loaded.get("video_opts") or {"duration": 6, "aspect_ratio": "16:9", "video_mode": ""}),
+                "video_opts": {
+                    "duration": 6,
+                    "aspect_ratio": "16:9",
+                    "video_mode": "",
+                    "visual_style": "",
+                    **dict(loaded.get("video_opts") or {}),
+                },
                 "image_opts": dict(loaded.get("image_opts") or {"aspect_ratio": "1:1"}),
                 "sb_opts": dict(loaded.get("sb_opts") or {"num_episodes": 4, "duration": 10, "aspect_ratio": "9:16"}),
                 "nar_opts": dict(loaded.get("nar_opts") or {"aspect_ratio": "9:16", "ai_bg_volume": 0.10}),
@@ -1364,8 +1372,90 @@ def _translate_muse_error(err: str) -> str:
     return s
 
 
+VIDEO_VISUAL_STYLES: list[tuple[str, str, str, str]] = [
+    ("", "Auto (Bebas)", "", ""),
+    (
+        "2d",
+        "2D Animasi",
+        "2D flat hand-drawn cel animation, strictly flat 2D cartoon illustration",
+        "STRICT VISUAL STYLE: Pure 2D flat hand-drawn cel animation with clean 2D line art and flat 2D shading. "
+        "Gaya wajib animasi 2D datar murni (seperti kartun/film animasi 2D klasik). "
+        "DO NOT render as 3D, NO 3D CGI, NO Pixar/Unreal 3D modeling, NO volumetric 3D depth.",
+    ),
+    (
+        "anime",
+        "Anime 2D",
+        "Japanese 2D anime cel animation, hand-drawn 2D linework",
+        "STRICT VISUAL STYLE: Classic Japanese 2D anime cel animation (hand-drawn 2D characters and painted 2D backgrounds). "
+        "Gaya wajib Anime Jepang 2D datar. Strictly 2D, DO NOT use 3D CGI or 3D modeling.",
+    ),
+    (
+        "3d",
+        "3D CGI",
+        "3D CGI animation, Pixar/Unreal Engine style 3D render",
+        "STRICT VISUAL STYLE: High-end 3D CGI animation with sculpted 3D characters, volumetric lighting, and rich 3D depth.",
+    ),
+    (
+        "real",
+        "Realistis",
+        "photorealistic live-action cinema footage, real camera",
+        "STRICT VISUAL STYLE: Photorealistic live-action video shot on a real cinema camera, natural textures and realistic lighting. "
+        "NOT animation, NOT 3D CGI, NOT cartoon.",
+    ),
+    (
+        "clay",
+        "Stop-Motion",
+        "tactile claymation stop-motion puppet animation",
+        "STRICT VISUAL STYLE: Handcrafted claymation / stop-motion puppet animation with miniature physical sets and subtle clay texture.",
+    ),
+    (
+        "pixel",
+        "Pixel 2D",
+        "retro 2D pixel art sprite animation, flat 16-bit 2D",
+        "STRICT VISUAL STYLE: Crisp retro 16-bit 2D pixel art animation on a flat 2D plane. "
+        "DO NOT use 3D CGI or smooth 3D rendering.",
+    ),
+    (
+        "comic",
+        "Komik 2D",
+        "2D comic book graphic novel ink illustration animation",
+        "STRICT VISUAL STYLE: Animated 2D comic book / graphic novel illustration with bold ink outlines and flat 2D/watercolor shading. "
+        "Strictly 2D, NOT 3D CGI.",
+    ),
+]
+_VIDEO_STYLE_MAP: dict[str, tuple[str, str, str]] = {
+    k: (label, prefix, directive) for k, label, prefix, directive in VIDEO_VISUAL_STYLES
+}
+
+
+def _resolve_video_visual_style(style_key: str, prompt: str) -> tuple[str, str, str]:
+    """Kembalikan (label, prompt_dengan_gaya, extra_directive). Deteksi otomatis jika user mengetik 2D/anime/dll."""
+    key = (style_key or "").strip().lower()
+    if not key:
+        low = (prompt or "").lower()
+        if re.search(r"\b2d\b|animasi\s*2d|kartun\s*2d|flat\s*2d|hand[\s-]*drawn", low):
+            key = "2d"
+        elif re.search(r"\banime\b|manga", low):
+            key = "anime"
+        elif re.search(r"\bpixel(?:\s*art)?\b", low):
+            key = "pixel"
+        elif re.search(r"\bclay(?:mation)?\b|stop[\s-]*motion", low):
+            key = "clay"
+        elif re.search(r"\bkomik\b|\bcomic\b|sketsa", low):
+            key = "comic"
+
+    label, prefix, directive = _VIDEO_STYLE_MAP.get(key, ("Auto (Bebas)", "", ""))
+    if prefix:
+        styled_prompt = f"[{prefix}] {prompt}"
+    else:
+        styled_prompt = prompt
+    return label, styled_prompt, directive
+
+
 def _video_opts_for(chat_id: int) -> dict:
-    return _session_state(chat_id)["video_opts"]
+    opts = _session_state(chat_id)["video_opts"]
+    opts.setdefault("visual_style", "")
+    return opts
 
 
 def _video_panel_content(chat_id: int) -> tuple[str, dict]:
@@ -1373,6 +1463,8 @@ def _video_panel_content(chat_id: int) -> tuple[str, dict]:
     dur = opts["duration"]
     ar = opts["aspect_ratio"]
     mode = opts["video_mode"]
+    vstyle = opts.get("visual_style", "")
+    style_lbl = _VIDEO_STYLE_MAP.get(vstyle, ("Auto (Bebas)", "", ""))[0]
     d_row = [
         {"text": f"{'✅ ' if dur == d else ''}{d}d", "callback_data": f"vopt:dur:{d}"}
         for d in (4, 6, 10, 15, 20, 30)
@@ -1385,6 +1477,14 @@ def _video_panel_content(chat_id: int) -> tuple[str, dict]:
         {"text": f"{'✅ ' if ar == r else ''}{r}", "callback_data": f"vopt:ar:{r}"}
         for r in ("21:9", "4:3", "3:4")
     ]
+    s_row1 = [
+        {"text": f"{'✅ ' if vstyle == k else ''}{lbl}", "callback_data": f"vopt:style:{k}"}
+        for k, lbl in (("", "Auto"), ("2d", "🎨 2D"), ("anime", "🌸 Anime 2D"), ("3d", "🧊 3D CGI"))
+    ]
+    s_row2 = [
+        {"text": f"{'✅ ' if vstyle == k else ''}{lbl}", "callback_data": f"vopt:style:{k}"}
+        for k, lbl in (("real", "📷 Realistis"), ("clay", "🧱 Clay"), ("pixel", "👾 Pixel 2D"), ("comic", "✏️ Komik"))
+    ]
     m_row = [
         {"text": f"{'✅ ' if mode == m else ''}{lbl}", "callback_data": f"vopt:mode:{m}"}
         for m, lbl in (("", "Normal"), ("edit", "Edit"), ("extend", "Extend"))
@@ -1393,8 +1493,9 @@ def _video_panel_content(chat_id: int) -> tuple[str, dict]:
         "🎬 <b>Buat Video (Muse Video 2)</b>\n\n"
         f"• Durasi: <b>{dur} detik</b>\n"
         f"• Rasio: <b>{ar}</b>\n"
+        f"• Jenis Visual: <b>{style_lbl}</b>\n"
         f"• Mode: <b>{mode or 'Normal'}</b>\n\n"
-        "Pilih opsi manual di bawah lalu kirim <b>prompt / foto+caption</b>, atau klik <b>📖 Ambil dari Storyboard</b>:"
+        "Pilih durasi, rasio & jenis visual di bawah lalu kirim <b>prompt / foto+caption</b>, atau klik <b>📖 Ambil dari Storyboard</b>:"
     )
     sb_row = [{"text": "📖 Ambil / Lanjut dari Storyboard", "callback_data": "act:video_from_sb"}]
     sbs = storyboard.list_storyboards(owner_id=_sid(chat_id), include_unowned=_is_admin_ctx(chat_id))
@@ -1406,7 +1507,7 @@ def _video_panel_content(chat_id: int) -> tuple[str, dict]:
                 "text": f"⚡ Lanjut Ep {next_ep['num']} ({latest.get('title', 'Serial')[:12]})",
                 "callback_data": f"sb_render:{latest['id']}:{next_ep['num']}",
             })
-    markup = {"inline_keyboard": [d_row, r_row1, r_row2, m_row, sb_row, [{"text": "❌ Batal", "callback_data": "act:cancel"}]]}
+    markup = {"inline_keyboard": [d_row, r_row1, r_row2, s_row1, s_row2, m_row, sb_row, [{"text": "❌ Batal", "callback_data": "act:cancel"}]]}
     return text, markup
 
 
@@ -1819,20 +1920,25 @@ def handle_video(chat_id: int, msg_id: int | None, prompt: str, image_data_url: 
     dur = opts["duration"]
     ar = opts["aspect_ratio"]
     mode = opts["video_mode"]
+    vstyle = opts.get("visual_style", "")
+    style_lbl, styled_prompt, style_extra = _resolve_video_visual_style(vstyle, prompt)
     job = _new_job(chat_id, "video", f"Video: {prompt[:26]}")
+    style_info = f", {style_lbl}" if style_extra else ""
     status_msg_id = send_text(
         chat_id,
-        f"🎬 Membuat antrean video ({dur}d, {ar})...",
+        f"🎬 Membuat antrean video ({dur}d, {ar}{style_info})...",
         reply_to=msg_id,
         reply_markup=_stop_job_markup(job),
     )
     try:
         payload: dict = {
             "model": "muse-video-2.0",
-            "prompt": prompt,
+            "prompt": styled_prompt,
             "duration": dur,
             "aspect_ratio": ar,
         }
+        if style_extra:
+            payload["extra"] = style_extra
         if mode:
             payload["video_mode"] = mode
         if image_data_url:
@@ -1925,6 +2031,8 @@ def handle_sb_view(chat_id: int, sb_id: str, msg_id: int | None = None, edit_msg
     done_cnt = sum(1 for e in eps if e.get("status") == "done")
     next_ep = next((e for e in eps if e.get("status") != "done"), None)
     trans = sb.get("transition") or "new"
+    edit_trans = sb.get("edit_transition") or "crossfade"
+    speech_qc = bool(sb.get("speech_qc"))
     ref_cnt = len(sb.get("ref_images") or [])
     ep_lines = []
     for e in eps[:12]:
@@ -1936,7 +2044,8 @@ def handle_sb_view(chat_id: int, sb_id: str, msg_id: int | None = None, edit_msg
         f"• Gaya: <i>{str(sb.get('style') or '-')[:120]}</i>\n"
         f"• Karakter: <i>{str(sb.get('characters') or '-')[:140]}</i>\n"
         f"• Format: <b>{sb.get('duration')}d</b> | <b>{sb.get('aspect_ratio')}</b> | Foto Ref: <b>{ref_cnt}</b>\n"
-        f"• Transisi: <b>{_TRANS_LABELS.get(trans, trans)}</b>\n"
+        f"• Transisi AI: <b>{_TRANS_LABELS.get(trans, trans)}</b>\n"
+        f"• Transisi Edit: <b>{video_merge.EDIT_TRANSITION_LABELS.get(edit_trans, edit_trans)}</b> | Audit Dialog: <b>{'ON' if speech_qc else 'OFF'}</b>\n"
         f"• Progres: <b>{done_cnt}/{len(eps)} Episode</b>\n\n"
         + "\n".join(ep_lines)
     )
@@ -1951,14 +2060,23 @@ def handle_sb_view(chat_id: int, sb_id: str, msg_id: int | None = None, edit_msg
         {"text": "📋 Pilih / Edit Ep", "callback_data": f"sb_eps:{sb['id']}"},
     ])
     rows.append([
-        {"text": f"🔄 Transisi", "callback_data": f"sb_trans:{sb['id']}"},
+        {"text": "🔄 Transisi AI", "callback_data": f"sb_trans:{sb['id']}"},
         {"text": f"🖼 Foto Karakter ({ref_cnt})", "callback_data": f"sb_ref:{sb['id']}"},
+    ])
+    rows.append([
+        {"text": "🎚 Transisi Edit", "callback_data": f"sb_mtrans:{sb['id']}"},
+        {"text": f"🎙 Dialog: {'ON' if speech_qc else 'OFF'}", "callback_data": f"sb_speech_qc:{sb['id']}"},
     ])
     rows.append([
         {"text": "✏️ Edit Gaya/Karakter", "callback_data": f"sb_edit_meta:{sb['id']}"},
     ])
     if done_cnt >= 2:
-        rows.append([{"text": f"🎞 Gabung {done_cnt} Episode Jadi 1 Video", "callback_data": f"sb_merge:{sb['id']}"}])
+        rows.append([
+            {"text": f"🔍 Audit QC ({done_cnt})", "callback_data": f"sb_audit:{sb['id']}"},
+            {"text": f"🎞 Gabung Pro ({done_cnt} Ep)", "callback_data": f"sb_merge:{sb['id']}"},
+        ])
+    elif done_cnt == 1:
+        rows.append([{"text": "🔍 Audit QC", "callback_data": f"sb_audit:{sb['id']}"}])
     rows.append([
         {"text": "🗑 Hapus", "callback_data": f"sb_del_ask:{sb['id']}"},
         {"text": "⬅️ Daftar Storyboard", "callback_data": "act:sb_menu"},
@@ -2121,31 +2239,198 @@ def _handle_sb_auto_render(chat_id: int, sb_id: str):
     send_text(chat_id, f"🏁 Selesai! <b>{ok_cnt}/{len(pending_eps)} episode</b> berhasil dirender.", reply_markup={"inline_keyboard": rows}, parse_mode="HTML")
 
 
-def _handle_sb_merge(chat_id: int, sb_id: str):
-    sb = storyboard.get_storyboard(sb_id)
-    if not sb or not _can_access_owned(sb, chat_id):
-        send_text(chat_id, "❌ Storyboard tidak ditemukan.")
+def _make_throttled_progress_cb(chat_id: int, status_msg_id: int):
+    state = {"last_ts": 0.0, "last_txt": ""}
+
+    def _cb(msg: str):
+        now = time.time()
+        if msg == state["last_txt"] or (now - state["last_ts"] < 2.2):
+            return
+        state["last_ts"] = now
+        state["last_txt"] = msg
+        try:
+            edit_text(chat_id, status_msg_id, msg, parse_mode="HTML")
+        except Exception:
+            pass
+
+    return _cb
+
+
+def _build_qc_action_markup(mode: str, obj_id: str, audit: dict, can_merge: bool) -> dict:
+    view_label = "📖 Buka Storyboard" if mode == "sb" else "🎙 Buka Proyek"
+    item_unit = "Ep" if mode == "sb" else "Seg"
+    flagged = [r for r in (audit.get("results") or []) if r.get("severity") in ("fail", "warn")]
+    rows = []
+    rerender_row = []
+    for item in flagged[:6]:
+        num = item["num"]
+        rerender_row.append({
+            "text": f"🔄 Ulang {item_unit} {num}",
+            "callback_data": f"{mode}_render:{obj_id}:{num}",
+        })
+        if len(rerender_row) == 2:
+            rows.append(rerender_row)
+            rerender_row = []
+    if rerender_row:
+        rows.append(rerender_row)
+
+    rows.append([{"text": "🔍 Cek Ulang QC", "callback_data": f"{mode}_audit:{obj_id}"}])
+    if can_merge:
+        if audit.get("fail_count", 0) > 0:
+            rows.append([{"text": "⚡ Tetap Gabung Paksa (Bypass Audit)", "callback_data": f"{mode}_merge_force:{obj_id}"}])
+        else:
+            rows.append([{"text": "🎞 Lanjut Gabung Pro", "callback_data": f"{mode}_merge_force:{obj_id}"}])
+    rows.append([{"text": view_label, "callback_data": f"{mode}_view:{obj_id}"}])
+    return {"inline_keyboard": rows}
+
+
+def _handle_pro_audit(chat_id: int, mode: str, obj_id: str):
+    if mode == "sb":
+        obj = storyboard.get_storyboard(obj_id)
+        not_found = "❌ Storyboard tidak ditemukan."
+        audit_fn = storyboard.audit_storyboard_clips
+        view_cb = f"sb_view:{obj_id}"
+        view_label = "📖 Buka Storyboard"
+    else:
+        obj = narration_studio.get_project(obj_id)
+        not_found = "❌ Proyek tidak ditemukan."
+        audit_fn = narration_studio.audit_project_clips
+        view_cb = f"nar_view:{obj_id}"
+        view_label = "🎙 Buka Proyek"
+    if not obj or not _can_access_owned(obj, chat_id):
+        send_text(chat_id, not_found)
         return
-    status_msg_id = send_text(chat_id, f"🎞 Menggabungkan episode <b>{sb.get('title')}</b> dengan FFmpeg...", parse_mode="HTML")
+    title = obj.get("title") or obj_id
+    run_speech = bool(obj.get("speech_qc"))
+    status_msg_id = send_text(
+        chat_id,
+        f"🔍 Mengaudit klip <b>{html.escape(str(title))}</b>..."
+        + ("\n<i>Termasuk transkripsi & cek dialog lokal.</i>" if run_speech else ""),
+        parse_mode="HTML",
+    )
     try:
-        out_path, count = storyboard.merge_episodes_ffmpeg(sb_id)
-        os.makedirs(CFG.media_dir, exist_ok=True)
-        media_name = f"serial_{sb_id}.mp4"
-        shutil.copy2(out_path, os.path.join(CFG.media_dir, media_name))
+        cb = _make_throttled_progress_cb(chat_id, status_msg_id)
+        audit = audit_fn(
+            obj_id,
+            run_speech_audit=run_speech,
+            api_base=API_BASE,
+            auth_headers=_auth_headers(chat_id),
+            progress_cb=cb,
+        )
+        report_html = video_qc.format_audit_report_html(audit, title=f"Audit QC — {title}")
+        markup = _build_qc_action_markup(mode, obj_id, audit, can_merge=len(audit.get("results") or []) >= 2)
+        edit_text(chat_id, status_msg_id, report_html, reply_markup=markup, parse_mode="HTML")
+    except Exception as exc:
+        edit_text(
+            chat_id,
+            status_msg_id,
+            f"❌ Gagal melakukan audit QC: {html.escape(str(exc))}",
+            reply_markup={"inline_keyboard": [[{"text": view_label, "callback_data": view_cb}]]},
+            parse_mode="HTML",
+        )
+
+
+def _handle_pro_merge(chat_id: int, mode: str, obj_id: str, force: bool = False):
+    if mode == "sb":
+        obj = storyboard.get_storyboard(obj_id)
+        not_found = "❌ Storyboard tidak ditemukan."
+        audit_fn = storyboard.audit_storyboard_clips
+        view_cb = f"sb_view:{obj_id}"
+        view_label = "📖 Buka Storyboard"
+        default_trans = "crossfade"
+        unit_label = "Episode"
+    else:
+        obj = narration_studio.get_project(obj_id)
+        not_found = "❌ Proyek tidak ditemukan."
+        audit_fn = narration_studio.audit_project_clips
+        view_cb = f"nar_view:{obj_id}"
+        view_label = "🎙 Buka Proyek"
+        default_trans = "cut"
+        unit_label = "Segmen Narasi & Kisah"
+    if not obj or not _can_access_owned(obj, chat_id):
+        send_text(chat_id, not_found)
+        return
+
+    title = str(obj.get("title") or obj_id)
+    edit_trans = obj.get("edit_transition") or default_trans
+    trans_label = video_merge.EDIT_TRANSITION_LABELS.get(edit_trans, edit_trans)
+    run_speech = bool(obj.get("speech_qc")) and not force
+    status_msg_id = send_text(
+        chat_id,
+        f"🔍 <b>Audit QC & Pro Editing — {html.escape(title)}</b>\n"
+        f"• Transisi: <b>{html.escape(trans_label)}</b>\n"
+        + ("• Mode paksa: memindai auto-trim sebelum menggabungkan..." if force else "• Memeriksa video, audio, dan sinkronisasi tiap klip..."),
+        parse_mode="HTML",
+    )
+    try:
+        cb = _make_throttled_progress_cb(chat_id, status_msg_id)
+        audit = audit_fn(
+            obj_id,
+            run_speech_audit=run_speech,
+            api_base=API_BASE,
+            auth_headers=_auth_headers(chat_id),
+            progress_cb=cb,
+        )
+        if not force and audit.get("fail_count", 0) > 0:
+            report_html = video_qc.format_audit_report_html(audit, title=f"Audit QC — {title}")
+            report_html += "\n\n⛔ <i>Penggabungan ditunda karena ada klip bermasalah. Render ulang klip terkait atau pilih Gabung Paksa.</i>"
+            markup = _build_qc_action_markup(mode, obj_id, audit, can_merge=len(audit.get("results") or []) >= 2)
+            edit_text(chat_id, status_msg_id, report_html, reply_markup=markup, parse_mode="HTML")
+            return
+
+        trim_bounds = audit.get("trim_bounds")
+        edit_text(
+            chat_id,
+            status_msg_id,
+            f"🎞 <b>Menggabungkan {html.escape(title)}</b>...\n"
+            f"• Auto-trim + Noise Reduction + Mastering -16 LUFS\n"
+            f"• Transisi: <b>{html.escape(trans_label)}</b>",
+            parse_mode="HTML",
+        )
+        if mode == "sb":
+            out_path, count = storyboard.merge_episodes_ffmpeg(
+                obj_id,
+                transition_style=edit_trans,
+                trim_bounds=trim_bounds,
+                progress_cb=cb,
+            )
+            os.makedirs(CFG.media_dir, exist_ok=True)
+            media_name = f"serial_{obj_id}.mp4"
+            shutil.copy2(out_path, os.path.join(CFG.media_dir, media_name))
+        else:
+            out_path, media_name, count = narration_studio.merge_project_ffmpeg(
+                obj_id,
+                transition_style=edit_trans,
+                trim_bounds=trim_bounds,
+                progress_cb=cb,
+            )
+
         bot_access.record_media_owner(out_path, _sid(chat_id))
         bot_access.record_media_owner(media_name, _sid(chat_id))
+        trimmed_cnt = sum(1 for b in (trim_bounds or []) if b is not None)
+        qc_note = f"Auto-trim {trimmed_cnt} klip" if trimmed_cnt else "QC Lolos"
         _deliver_video_bytes(
             chat_id,
             None,
             status_msg_id,
             None,
-            caption=f"🎞 {sb.get('title')} (Gabungan {count} Episode)",
+            caption=f"🎞 {title} ({count} {unit_label} • {trans_label} • {qc_note} • Audio -16 LUFS)",
             public_url=f"/v1/media/{media_name}",
-            done_markup={"inline_keyboard": [[{"text": "📖 Buka Storyboard", "callback_data": f"sb_view:{sb_id}"}, {"text": "🏠 Menu Utama", "callback_data": "act:menu"}]]},
+            done_markup={"inline_keyboard": [[{"text": view_label, "callback_data": view_cb}, {"text": "🏠 Menu Utama", "callback_data": "act:menu"}]]},
             local_file_path=out_path,
         )
     except Exception as exc:
-        edit_text(chat_id, status_msg_id, f"❌ Gagal menggabungkan episode: {exc}", reply_markup={"inline_keyboard": [[{"text": "📖 Buka Storyboard", "callback_data": f"sb_view:{sb_id}"}]]})
+        edit_text(
+            chat_id,
+            status_msg_id,
+            f"❌ Gagal menggabungkan: {html.escape(str(exc))}",
+            reply_markup={"inline_keyboard": [[{"text": view_label, "callback_data": view_cb}]]},
+            parse_mode="HTML",
+        )
+
+
+def _handle_sb_merge(chat_id: int, sb_id: str, force: bool = False):
+    _handle_pro_merge(chat_id, "sb", sb_id, force=force)
 
 
 # ------------------------- Studio Narasi (Terpisah) -------------------------
@@ -2209,6 +2494,8 @@ def handle_nar_view(chat_id: int, proj_id: str, msg_id: int | None = None, edit_
     ins_cnt = sum(1 for s in segs if s.get("kind") == "insert")
     next_seg = next((s for s in segs if s.get("status") != "done"), None)
     ref_cnt = len(proj.get("ref_images") or [])
+    edit_trans = proj.get("edit_transition") or "cut"
+    speech_qc = bool(proj.get("speech_qc"))
 
     lines = []
     for s in segs[:14]:
@@ -2222,6 +2509,7 @@ def handle_nar_view(chat_id: int, proj_id: str, msg_id: int | None = None, edit_
         f"🎙 <b>{proj.get('title')}</b> (<code>{proj['id']}</code>)\n\n"
         f"• Audio Asli: <b>{int(proj.get('audio_duration') or 0)} detik</b> | Rasio: <b>{proj.get('aspect_ratio')}</b>\n"
         f"• Segmen: <b>{nar_cnt} Narasi</b> + <b>{ins_cnt} Sisipan Kisah</b> | Foto Ref: <b>{ref_cnt}</b>\n"
+        f"• Transisi Edit: <b>{video_merge.EDIT_TRANSITION_LABELS.get(edit_trans, edit_trans)}</b> | Audit Dialog: <b>{'ON' if speech_qc else 'OFF'}</b>\n"
         f"• Progres: <b>{done_cnt}/{len(segs)} Segmen</b>\n\n"
         + "\n".join(lines)
     )
@@ -2235,8 +2523,17 @@ def handle_nar_view(chat_id: int, proj_id: str, msg_id: int | None = None, edit_
         {"text": "📋 Kelola / Sisipkan Kisah", "callback_data": f"nar_segs:{proj_id}:0"},
         {"text": f"🖼 Foto Karakter ({ref_cnt})", "callback_data": f"nar_ref:{proj_id}"},
     ])
+    rows.append([
+        {"text": "🎚 Transisi Edit", "callback_data": f"nar_mtrans:{proj_id}"},
+        {"text": f"🎙 Dialog: {'ON' if speech_qc else 'OFF'}", "callback_data": f"nar_speech_qc:{proj_id}"},
+    ])
     if done_cnt >= 2:
-        rows.append([{"text": f"🎞 Gabung {done_cnt} Segmen Jadi Film Utuh", "callback_data": f"nar_merge:{proj_id}"}])
+        rows.append([
+            {"text": f"🔍 Audit QC ({done_cnt})", "callback_data": f"nar_audit:{proj_id}"},
+            {"text": f"🎞 Gabung Pro ({done_cnt} Seg)", "callback_data": f"nar_merge:{proj_id}"},
+        ])
+    elif done_cnt == 1:
+        rows.append([{"text": "🔍 Audit QC", "callback_data": f"nar_audit:{proj_id}"}])
     rows.append([
         {"text": "🗑 Hapus", "callback_data": f"nar_del_ask:{proj_id}"},
         {"text": "⬅️ Daftar Narasi", "callback_data": "act:nar_menu"},
@@ -2414,28 +2711,8 @@ def _handle_nar_auto_render(chat_id: int, proj_id: str):
     send_text(chat_id, f"🏁 Selesai! <b>{ok_cnt}/{len(pending)} segmen</b> berhasil dirender.", reply_markup={"inline_keyboard": rows}, parse_mode="HTML")
 
 
-def _handle_nar_merge(chat_id: int, proj_id: str):
-    proj = narration_studio.get_project(proj_id)
-    if not proj or not _can_access_owned(proj, chat_id):
-        send_text(chat_id, "❌ Proyek tidak ditemukan.")
-        return
-    status_msg_id = send_text(chat_id, f"🎞 Menggabungkan semua segmen <b>{proj.get('title')}</b> dengan FFmpeg...", parse_mode="HTML")
-    try:
-        out_path, media_name, count = narration_studio.merge_project_ffmpeg(proj_id)
-        bot_access.record_media_owner(out_path, _sid(chat_id))
-        bot_access.record_media_owner(media_name, _sid(chat_id))
-        _deliver_video_bytes(
-            chat_id,
-            None,
-            status_msg_id,
-            None,
-            caption=f"🎞 {proj.get('title')} ({count} Segmen Narasi & Kisah)",
-            public_url=f"/v1/media/{media_name}",
-            done_markup={"inline_keyboard": [[{"text": "🎙 Buka Proyek", "callback_data": f"nar_view:{proj_id}"}, {"text": "🏠 Menu Utama", "callback_data": "act:menu"}]]},
-            local_file_path=out_path,
-        )
-    except Exception as exc:
-        edit_text(chat_id, status_msg_id, f"❌ Gagal menggabungkan proyek: {exc}", reply_markup={"inline_keyboard": [[{"text": "🎙 Buka Proyek", "callback_data": f"nar_view:{proj_id}"}]]})
+def _handle_nar_merge(chat_id: int, proj_id: str, force: bool = False):
+    _handle_pro_merge(chat_id, "nar", proj_id, force=force)
 
 
 def _start_nar_from_audio_path(chat_id: int, msg_id: int, audio_path: str, theme: str):
@@ -3105,6 +3382,8 @@ def _dispatch_callback(chat_id: int, msg_id: int | None, data: str):
             opts["aspect_ratio"] = val
         elif key == "mode":
             opts["video_mode"] = val
+        elif key == "style":
+            opts["visual_style"] = val
         _save_session_state(chat_id)
         txt, markup = _video_panel_content(chat_id)
         edit_text(chat_id, msg_id, txt, reply_markup=markup, parse_mode="HTML")
@@ -3158,15 +3437,37 @@ def _dispatch_callback(chat_id: int, msg_id: int | None, data: str):
             sb["transition"] = order[(order.index(cur) + 1) % len(order)] if cur in order else "new"
             storyboard.save_storyboard(sb)
         handle_sb_view(chat_id, sb_id, edit_msg_id=msg_id)
+    elif data.startswith("sb_mtrans:"):
+        sb_id = data.split(":", 1)[1]
+        sb = storyboard.get_storyboard(sb_id)
+        if sb and _can_access_owned(sb, chat_id):
+            order = ["crossfade", "fadeblack", "cut"]
+            cur = sb.get("edit_transition") or "crossfade"
+            sb["edit_transition"] = order[(order.index(cur) + 1) % len(order)] if cur in order else "crossfade"
+            storyboard.save_storyboard(sb)
+        handle_sb_view(chat_id, sb_id, edit_msg_id=msg_id)
+    elif data.startswith("sb_speech_qc:"):
+        sb_id = data.split(":", 1)[1]
+        sb = storyboard.get_storyboard(sb_id)
+        if sb and _can_access_owned(sb, chat_id):
+            sb["speech_qc"] = not bool(sb.get("speech_qc"))
+            storyboard.save_storyboard(sb)
+        handle_sb_view(chat_id, sb_id, edit_msg_id=msg_id)
     elif data.startswith("sb_render:"):
         _, sb_id, ep_s = data.split(":", 2)
         _render_one_sb_episode(chat_id, sb_id, int(ep_s))
     elif data.startswith("sb_auto:"):
         sb_id = data.split(":", 1)[1]
         _handle_sb_auto_render(chat_id, sb_id)
+    elif data.startswith("sb_audit:"):
+        sb_id = data.split(":", 1)[1]
+        _handle_pro_audit(chat_id, "sb", sb_id)
+    elif data.startswith("sb_merge_force:"):
+        sb_id = data.split(":", 1)[1]
+        _handle_sb_merge(chat_id, sb_id, force=True)
     elif data.startswith("sb_merge:"):
         sb_id = data.split(":", 1)[1]
-        _handle_sb_merge(chat_id, sb_id)
+        _handle_sb_merge(chat_id, sb_id, force=False)
     elif data.startswith("sb_eps:"):
         sb_id = data.split(":", 1)[1]
         sb = storyboard.get_storyboard(sb_id)
@@ -3278,9 +3579,31 @@ def _dispatch_callback(chat_id: int, msg_id: int | None, data: str):
     elif data.startswith("nar_auto:"):
         proj_id = data.split(":", 1)[1]
         _handle_nar_auto_render(chat_id, proj_id)
+    elif data.startswith("nar_mtrans:"):
+        proj_id = data.split(":", 1)[1]
+        proj = narration_studio.get_project(proj_id)
+        if proj and _can_access_owned(proj, chat_id):
+            order = ["cut", "fadeblack", "crossfade"]
+            cur = proj.get("edit_transition") or "cut"
+            proj["edit_transition"] = order[(order.index(cur) + 1) % len(order)] if cur in order else "cut"
+            narration_studio.save_project(proj)
+        handle_nar_view(chat_id, proj_id, edit_msg_id=msg_id)
+    elif data.startswith("nar_speech_qc:"):
+        proj_id = data.split(":", 1)[1]
+        proj = narration_studio.get_project(proj_id)
+        if proj and _can_access_owned(proj, chat_id):
+            proj["speech_qc"] = not bool(proj.get("speech_qc"))
+            narration_studio.save_project(proj)
+        handle_nar_view(chat_id, proj_id, edit_msg_id=msg_id)
+    elif data.startswith("nar_audit:"):
+        proj_id = data.split(":", 1)[1]
+        _handle_pro_audit(chat_id, "nar", proj_id)
+    elif data.startswith("nar_merge_force:"):
+        proj_id = data.split(":", 1)[1]
+        _handle_nar_merge(chat_id, proj_id, force=True)
     elif data.startswith("nar_merge:"):
         proj_id = data.split(":", 1)[1]
-        _handle_nar_merge(chat_id, proj_id)
+        _handle_nar_merge(chat_id, proj_id, force=False)
     elif data.startswith("nar_segs:"):
         _, proj_id, page_s = data.split(":", 2)
         page = int(page_s)

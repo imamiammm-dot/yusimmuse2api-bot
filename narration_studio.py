@@ -29,6 +29,8 @@ import uuid
 import requests
 
 from config import CFG
+import video_merge
+import video_qc
 
 NAR_DIR = os.path.join(CFG.data_dir, "narration")
 NAR_AUDIO_DIR = os.path.join(NAR_DIR, "audio")
@@ -581,21 +583,29 @@ def _target_dimensions(aspect_ratio: str) -> tuple[int, int]:
 
 
 def mix_segment_audio(proj: dict, seg: dict, raw_video_path: str) -> str:
-    """Siapkan segmen MP4 seragam (narasi asli 100% + AI ambience, atau sisipan 100% AI)."""
+    """Siapkan segmen MP4 seragam (narasi asli terkalibrasi -16 LUFS + AI ambience, atau sisipan -16 LUFS)."""
     ensure_dirs()
     if not shutil.which("ffmpeg"):
         raise RuntimeError("ffmpeg tidak tersedia.")
 
     w, h = _target_dimensions(proj.get("aspect_ratio") or "9:16")
     out_path = os.path.join(NAR_SEG_DIR, f"{proj['id']}_seg_{seg['num']:03d}.mp4")
-    v_scale = f"scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,fps=24,format=yuv420p"
+    v_scale = f"scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=24,format=yuv420p"
 
     if seg.get("kind") == "insert":
-        # Sisipan kisah: pertahankan audio penuh dari Muse (dengan fallback silent track jika tidak ada audio)
+        # Sisipan kisah: pertahankan audio penuh dari Muse & samakan volume ke -16 LUFS
+        ln_flt = video_merge.build_loudnorm_filter(video_merge.measure_loudnorm(raw_video_path))
+        af_parts = ([ln_flt] if ln_flt else []) + [
+            "aresample=48000:async=1:first_pts=0",
+            "aformat=sample_fmts=fltp:channel_layouts=stereo",
+            "alimiter=limit=0.92:attack=5:release=50",
+            "asetpts=PTS-STARTPTS",
+        ]
         r = subprocess.run(
             [
                 "ffmpeg", "-y", "-i", raw_video_path,
                 "-vf", v_scale,
+                "-af", ",".join(af_parts),
                 "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
                 "-c:a", "aac", "-ar", "48000", "-ac", "2", "-b:a", "128k",
                 "-movflags", "+faststart", out_path,
@@ -643,12 +653,26 @@ def mix_segment_audio(proj: dict, seg: dict, raw_video_path: str) -> str:
     if not os.path.isfile(audio_src):
         raise FileNotFoundError(f"File audio narasi tidak ditemukan: {audio_src}")
 
+    # Kalibrasi volume audio narator 1x per proyek agar seluruh blok narasi konsisten di -16 LUFS
+    nar_stats = proj.get("audio_loudnorm")
+    if not isinstance(nar_stats, dict):
+        nar_stats = video_merge.measure_loudnorm(audio_src)
+        if nar_stats:
+            proj["audio_loudnorm"] = nar_stats
+            save_project(proj)
+    nar_ln = video_merge.build_loudnorm_filter(nar_stats)
+    nar_chain = ([nar_ln] if nar_ln else []) + ["aresample=48000:async=1", "aformat=sample_fmts=fltp:channel_layouts=stereo", "volume=1.0"]
+
     if bg_vol > 0.01:
-        # Coba campur narasi asli (1.0) + ambience video AI (bg_vol)
+        bg_ln = video_merge.build_loudnorm_filter(video_merge.measure_loudnorm(raw_video_path))
+        bg_parts = [f"atrim=0:{target_dur:.3f}", "asetpts=PTS-STARTPTS"]
+        if bg_ln:
+            bg_parts.append(bg_ln)
+        bg_parts.extend(["aresample=48000:async=1", "aformat=sample_fmts=fltp:channel_layouts=stereo", f"volume={bg_vol:.2f}"])
         filter_cmp = (
-            f"[0:a]atrim=0:{target_dur:.3f},asetpts=PTS-STARTPTS,aresample=48000,aformat=channel_layouts=stereo,volume={bg_vol:.2f}[bg];"
-            f"[1:a]aresample=48000,aformat=channel_layouts=stereo,volume=1.0[nar];"
-            f"[nar][bg]amix=inputs=2:duration=first:dropout_transition=1[aout]"
+            f"[0:a]{','.join(bg_parts)}[bg];"
+            f"[1:a]{','.join(nar_chain)}[nar];"
+            f"[nar][bg]amix=inputs=2:duration=first:dropout_transition=1,alimiter=limit=0.92:attack=5:release=50[aout]"
         )
         r = subprocess.run(
             [
@@ -670,14 +694,15 @@ def mix_segment_audio(proj: dict, seg: dict, raw_video_path: str) -> str:
         if r.returncode == 0 and os.path.isfile(out_path) and os.path.getsize(out_path) > 0:
             return out_path
 
-    # Fallback: audio murni dari potongan narasi asli
+    # Fallback: audio murni dari potongan narasi asli (tetap terkalibrasi -16 LUFS)
+    nar_only_af = ",".join(nar_chain + ["alimiter=limit=0.92:attack=5:release=50"])
     subprocess.run(
         [
             "ffmpeg", "-y",
             "-i", raw_video_path,
             "-ss", f"{start:.3f}", "-to", f"{end:.3f}", "-i", audio_src,
             "-map", "0:v:0", "-map", "1:a:0",
-            "-vf", vf, "-t", f"{target_dur:.3f}",
+            "-vf", vf, "-af", nar_only_af, "-t", f"{target_dur:.3f}",
             "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
             "-c:a", "aac", "-ar", "48000", "-ac", "2", "-b:a", "128k",
             "-movflags", "+faststart", out_path,
@@ -690,35 +715,75 @@ def mix_segment_audio(proj: dict, seg: dict, raw_video_path: str) -> str:
     return out_path
 
 
-def merge_project_ffmpeg(proj_id: str) -> tuple[str, str, int]:
-    """Gabungkan semua segmen yang sudah jadi dan salin ke data/media/ untuk URL HTTPS."""
+def _completed_project_items(proj: dict) -> list[dict]:
+    items: list[dict] = []
+    for s in sorted(proj.get("segments") or [], key=lambda x: x.get("num", 0)):
+        p = s.get("mixed_video") or ""
+        if p and os.path.isfile(p):
+            kind_lbl = "Narasi" if s.get("kind") == "narration" else "Kisah"
+            exp = s.get("transcript") or s.get("prompt") or ""
+            items.append({
+                "num": s.get("num"),
+                "label": f"Seg {s.get('num')} ({kind_lbl})",
+                "path": p,
+                "expected_text": exp,
+            })
+    return items
+
+
+def audit_project_clips(
+    proj_id: str,
+    run_speech_audit: bool = False,
+    api_base: str = "",
+    auth_headers: dict | None = None,
+    progress_cb=None,
+) -> dict:
+    """Audit kualitas teknis & opsional kesesuaian suara tiap segmen proyek narasi."""
     proj = get_project(proj_id)
     if not proj:
         raise ValueError("Proyek narasi tidak ditemukan.")
-    segs = sorted(proj.get("segments") or [], key=lambda x: x.get("num", 0))
-    files = [s.get("mixed_video") for s in segs if s.get("mixed_video") and os.path.isfile(s["mixed_video"])]
+    items = _completed_project_items(proj)
+    if not items:
+        raise ValueError("Belum ada segmen yang selesai dirender untuk diaudit.")
+    return video_qc.audit_sequence(
+        items,
+        run_speech_audit=run_speech_audit,
+        api_base=api_base,
+        auth_headers=auth_headers,
+        progress_cb=progress_cb,
+    )
+
+
+def merge_project_ffmpeg(
+    proj_id: str,
+    transition_style: str | None = None,
+    trim_bounds: list[tuple[float, float] | None] | None = None,
+    progress_cb=None,
+) -> tuple[str, str, int]:
+    """Gabungkan semua segmen yang sudah jadi secara sinkron dan salin ke data/media/."""
+    proj = get_project(proj_id)
+    if not proj:
+        raise ValueError("Proyek narasi tidak ditemukan.")
+    items = _completed_project_items(proj)
+    files = [it["path"] for it in items]
     if len(files) < 2:
         raise ValueError("Minimal perlu 2 segmen yang sudah selesai dirender untuk digabungkan.")
 
     ensure_dirs()
     out_path = os.path.join(NAR_MERGED_DIR, f"{proj_id}_full.mp4")
-    tmp_dir = tempfile.mkdtemp(prefix="nar_merge_")
-    list_file = os.path.join(tmp_dir, "list.txt")
-    try:
-        with open(list_file, "w", encoding="utf-8") as f:
-            for p in files:
-                esc = p.replace("'", "'\\''")
-                f.write(f"file '{esc}'\n")
-        subprocess.run(
-            ["ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", list_file, "-c", "copy", "-movflags", "+faststart", out_path],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            timeout=300,
-            check=True,
-        )
-        os.makedirs(CFG.media_dir, exist_ok=True)
-        media_name = f"narasi_{proj_id}.mp4"
-        shutil.copy2(out_path, os.path.join(CFG.media_dir, media_name))
-        return out_path, media_name, len(files)
-    finally:
-        shutil.rmtree(tmp_dir, ignore_errors=True)
+    # Default narasi: cut bersih (agar kata narator tidak tumpang tindih), bisa diubah ke fadeblack/crossfade
+    style = (transition_style or proj.get("edit_transition") or "cut").strip().lower()
+    count = video_merge.merge_clips_uniform(
+        files,
+        out_path,
+        aspect_ratio=proj.get("aspect_ratio") or "",
+        normalize_audio=not bool(proj.get("audio_loudnorm")),
+        master_audio=not bool(proj.get("audio_loudnorm")),
+        transition_style=style,
+        trim_bounds=trim_bounds,
+        progress_cb=progress_cb,
+    )
+    os.makedirs(CFG.media_dir, exist_ok=True)
+    media_name = f"narasi_{proj_id}.mp4"
+    shutil.copy2(out_path, os.path.join(CFG.media_dir, media_name))
+    return out_path, media_name, count
