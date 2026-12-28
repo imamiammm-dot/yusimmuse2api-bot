@@ -406,6 +406,27 @@ def _file_to_data_url(path: str, mime: str) -> str:
     return f"data:{mime};base64,{b64}"
 
 
+def _extract_frame_data_url(video_path: str, at_sec: float = 1.0) -> str | None:
+    """Ambil satu frame video sebagai referensi karakter otomatis."""
+    if not os.path.isfile(video_path) or not shutil.which("ffmpeg"):
+        return None
+    tmp_dir = tempfile.mkdtemp(prefix="sb_frame_")
+    out_jpg = os.path.join(tmp_dir, "frame.jpg")
+    try:
+        subprocess.run(
+            ["ffmpeg", "-y", "-ss", f"{at_sec:.2f}", "-i", video_path,
+             "-frames:v", "1", "-q:v", "2", out_jpg],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            timeout=30, check=False)
+        if os.path.isfile(out_jpg) and os.path.getsize(out_jpg) > 0:
+            return _file_to_data_url(out_jpg, "image/jpeg")
+    except Exception:
+        pass
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+    return None
+
+
 def _extract_last_frame_data_url(video_path: str) -> str | None:
     if not os.path.isfile(video_path) or not shutil.which("ffmpeg"):
         return None
@@ -473,8 +494,22 @@ def build_episode_payload(sb: dict, ep_num: int, transition_override: str | None
         ctx_parts.append(f"Gaya visual tetap: {sb['style']}")
     if sb.get("characters"):
         ctx_parts.append(f"Karakter tetap: {sb['characters']}")
-    if prev_ep and prev_ep.get("summary"):
-        ctx_parts.append(f"Konteks episode sebelumnya (Ep {prev_ep['num']}): {prev_ep['summary']}")
+    if sb.get("video_style"):
+        ctx_parts.append(f"Gaya/jenis video: {sb['video_style']}")
+    if sb.get("genre"):
+        ctx_parts.append(f"Genre: {sb['genre']}")
+    # Paket kontinuitas: semua data episode sebelumnya ikut dikirim, jadi
+    # akun pengganti pun punya konteks lengkap dan hasil tidak melenceng.
+    prev_done = [e for e in episodes
+                 if e.get("num", 0) < ep_num and (e.get("summary") or e.get("prompt"))]
+    if prev_done:
+        ringkasan = " | ".join(
+            f"Ep {e['num']} {e.get('title') or ''}: "
+            f"{(e.get('summary') or e.get('prompt') or '')[:200]}"
+            for e in prev_done[-6:])
+        ctx_parts.append(f"Ringkasan episode sebelumnya: {ringkasan}")
+    if prev_ep and prev_ep.get("dialog"):
+        ctx_parts.append(f"Dialog episode sebelumnya: {str(prev_ep['dialog'])[:300]}")
 
     ref_imgs: list[str] = []
     for rp in sb.get("ref_images") or []:
@@ -507,10 +542,33 @@ def build_episode_payload(sb: dict, ep_num: int, transition_override: str | None
             payload["images"] = imgs[:4]
             if ref_imgs:
                 ctx_parts.append("Gunakan @Image1 sebagai frame awal dan pertahankan identitas karakter dari gambar referensi")
-    elif ref_imgs:
-        payload["images"] = ref_imgs[:4]
-        ctx_parts.append("Pertahankan konsistensi karakter & visual sesuai @Image1")
+    else:
+        # Referensi karakter otomatis: frame episode pertama yang sudah
+        # jadi + frame episode sebelumnya, supaya wajah/pakaian/gaya tetap
+        # sama walau akun yang merender berganti.
+        auto_refs: list[str] = []
+        done_eps = [e for e in episodes
+                    if e.get("num", 0) < ep_num and e.get("media_filename")]
+        for src_ep, at in ((done_eps[0], 1.0) if done_eps else (None, 0),
+                           (prev_ep, 1.0)):
+            if not src_ep or not src_ep.get("media_filename"):
+                continue
+            fpath = os.path.join(CFG.media_dir, src_ep["media_filename"])
+            if os.path.isfile(fpath):
+                frame = _extract_frame_data_url(fpath, at)
+                if frame and frame not in auto_refs:
+                    auto_refs.append(frame)
+        imgs = (auto_refs + ref_imgs)[:4]
+        if imgs:
+            payload["images"] = imgs
+            ctx_parts.append(
+                "Gambar referensi adalah frame episode sebelumnya dari serial "
+                "ini: pertahankan persis wajah, rambut, pakaian, dan gaya "
+                "visual tokoh seperti di gambar referensi, jangan ganti orang")
 
+    if sb.get("pinned_account_id"):
+        # Kunci 1 akun per storyboard selama akun itu sehat.
+        payload["preferred_account_id"] = sb["pinned_account_id"]
     ctx_parts.append(f"Adegan Episode {ep_num}: {ep['prompt']}")
     payload["prompt"] = ". ".join(ctx_parts)
     return payload

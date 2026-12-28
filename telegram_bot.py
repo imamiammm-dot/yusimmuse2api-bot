@@ -2148,6 +2148,10 @@ def _render_one_sb_episode(
             st = res["task"]
             url = st.get("url") or ""
             media_fn = os.path.basename(url.split("?")[0]) if url else ""
+            acc_id = st.get("account") or ""
+            if acc_id:
+                ep["account_id"] = acc_id
+                sb["pinned_account_id"] = acc_id
             ep["status"] = "done"
             ep["task_id"] = st.get("id") or ""
             ep["media_filename"] = media_fn

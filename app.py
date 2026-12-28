@@ -644,6 +644,7 @@ class VideoRequest(BaseModel):
     files: list | None = None
     image_url: Any = None
     reference_image: str | None = None
+    preferred_account_id: str | None = None
 
 
 class ChatMessage(BaseModel):
@@ -1375,7 +1376,8 @@ def _generation_callback(callback, *args):
 
 
 def _run_generation(prompt: str, kind: str, timeout: int,
-                    account_id: str | None = None, on_progress=None,
+                    account_id: str | None = None, preferred_id: str | None = None,
+                    on_progress=None,
                     reference_image: str | None = None,
                     reference_images: list[str] | None = None,
                     on_acquired=None, on_account=None, on_queue=None, on_error=None,
@@ -1396,7 +1398,7 @@ def _run_generation(prompt: str, kind: str, timeout: int,
     if stop_event is not None and stop_event.is_set():
         GEN_LOCK.release()
         raise MuseCancelledError("Dihentikan oleh pengguna")
-    if (kind == "video" and not account_id and VIDEO_HEDGE and _overload_recent()
+    if (kind == "video" and not account_id and not preferred_id and VIDEO_HEDGE and _overload_recent()
             and _idle_account_count("video", owner_id=owner_id, include_unowned=include_unowned) >= 2
             and GEN_LOCK.acquire(blocking=False)):
         # Both slots now belong to the two parallel attempts, which release them.
@@ -1412,7 +1414,8 @@ def _run_generation(prompt: str, kind: str, timeout: int,
                                       on_queue=on_queue, on_error=on_error,
                                       queued=queued, queue_timeout=queue_timeout,
                                       stop_event=stop_event,
-                                      owner_id=owner_id, include_unowned=include_unowned)
+                                      owner_id=owner_id, include_unowned=include_unowned,
+                                      preferred_id=preferred_id)
     finally:
         GEN_LOCK.release()
 
@@ -1546,7 +1549,8 @@ def _run_generation_locked(prompt: str, kind: str, timeout: int,
                     deadline=None, on_acquired=None, on_account=None,
                     on_queue=None, on_error=None, queued=0.0, queue_timeout=None,
                     stop_event: threading.Event | None = None,
-                    owner_id: int | None = None, include_unowned: bool = True) -> tuple[dict, str | None]:
+                    owner_id: int | None = None, include_unowned: bool = True,
+                    preferred_id: str | None = None) -> tuple[dict, str | None]:
     def cancelled() -> bool:
         return stop_event is not None and stop_event.is_set()
 
@@ -1568,7 +1572,7 @@ def _run_generation_locked(prompt: str, kind: str, timeout: int,
             _generation_callback(on_queue, queued)
 
     tried_ids: set[str] = set()
-    cur_acc = lease(account_id=account_id, preferred_id=None, rotate=True, kind=kind,
+    cur_acc = lease(account_id=account_id, preferred_id=preferred_id, rotate=True, kind=kind,
                     owner_id=owner_id, include_unowned=include_unowned)
     if deadline is None:
         deadline = time.monotonic() + max(1, timeout)
@@ -1852,7 +1856,7 @@ def _queue_image(req: ImageRequest, prompt: str, reference_images: list[str],
                 on_acquired=_on_acquired, on_account=timing.account,
                 on_queue=timing.queued, on_error=timing.error,
                 owner_id=owner_id, include_unowned=include_unowned,
-                stop_event=stop_ev)
+                stop_event=stop_ev, preferred_id=getattr(req, "preferred_account_id", None))
             # Store only media metadata, not large base64 payloads or reference credentials.
             store.update_task(tid, status="completed", progress=100, account=acc_id,
                               **timing.finish(),
@@ -2050,7 +2054,7 @@ async def create_video(req: VideoRequest, request: Request, _=Depends(auth)):
                                           reference_images=ref_images, on_acquired=_on_acquired, on_account=timing.account,
                 on_queue=timing.queued, on_error=timing.error,
                 owner_id=owner_id, include_unowned=include_unowned,
-                stop_event=stop_ev)
+                stop_event=stop_ev, preferred_id=getattr(req, "preferred_account_id", None))
             vurl = media_url(res["filename"])
             store.update_task(tid, status="completed", progress=100, account=acc_id,
                               **timing.finish(),

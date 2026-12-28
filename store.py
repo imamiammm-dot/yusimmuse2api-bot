@@ -506,6 +506,18 @@ class Store:
                 healthy = [a for a in live if a.get("ok") is not False]
                 candidates = healthy if healthy else live
 
+            if is_video and preferred_id:
+                # Kunci akun per storyboard: pakai akun yang sama selama
+                # masih sehat/tidak cooldown; kalau tidak, jatuh ke rotasi.
+                for a in candidates:
+                    if a["id"] == preferred_id:
+                        self._sticky_id = preferred_id
+                        self._sticky_count = 1
+                        if record_use:
+                            a["last_used"] = now
+                            a["use_count"] = a.get("use_count", 0) + 1
+                            _write(self.cfg.accounts_file, self.accounts)
+                        return a
             if is_video:
                 candidates.sort(key=lambda a: (
                     len(self._prune_video_ts(a, now)),
