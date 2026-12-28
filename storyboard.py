@@ -217,6 +217,9 @@ def generate_storyboard_via_muse(
     aspect_ratio: str = "16:9",
     timeout: int = 180,
     owner_id: int | None = None,
+    video_style: str = "",
+    genre: str = "",
+    style_custom: str = "",
 ) -> dict:
     """Minta Muse AI menyusun storyboard serial terstruktur dalam bahasa Indonesia."""
     num_episodes = max(2, min(12, int(num_episodes or 4)))
@@ -236,9 +239,20 @@ def generate_storyboard_via_muse(
         "  ]\n"
         "}"
     )
+    arahan = []
+    if video_style.strip():
+        arahan.append(
+            f"Gaya/jenis video WAJIB: {video_style.strip()}. Seluruh episode, "
+            "prompt visual, pencahayaan, dan gerakan kamera harus konsisten "
+            "dengan gaya ini, dan field \"style\" harus menyebutkannya.")
+    if genre.strip():
+        arahan.append(f"Genre cerita WAJIB: {genre.strip()}, sesuaikan alur, dialog, dan suasana dengannya.")
+    if style_custom.strip():
+        arahan.append(f"Arahan gaya tambahan dari pengguna: {style_custom.strip()}")
+    arahan_txt = ("\n\nArahan pengguna:\n- " + "\n- ".join(arahan)) if arahan else ""
     user_msg = (
         f"Buatkan storyboard serial video {num_episodes} episode (bahasa utama Indonesia, atau sesuaikan dengan bahasa input jika pengguna menulis dalam bahasa Inggris/lainnya) "
-        f"(masing-masing berdurasi {duration} detik, rasio {aspect_ratio}) dari ide berikut:\n\n{premise.strip()}"
+        f"(masing-masing berdurasi {duration} detik, rasio {aspect_ratio}) dari ide berikut:\n\n{premise.strip()}{arahan_txt}"
     )
     r = requests.post(
         f"{api_base.rstrip('/')}/v1/chat/completions",
@@ -257,15 +271,21 @@ def generate_storyboard_via_muse(
         raise RuntimeError(f"Gagal menyusun storyboard ({r.status_code}): {r.text[:300]}")
     reply = (((r.json().get("choices") or [{}])[0]).get("message") or {}).get("content") or ""
     parsed = _extract_json_block(reply)
+    chosen_style = ", ".join(
+        s for s in (video_style.strip(), style_custom.strip()) if s)
     if not parsed or not parsed.get("episodes"):
         # Fallback jika model tidak mengembalikan JSON murni
-        return create_manual_storyboard(
+        sb_fb = create_manual_storyboard(
             title=premise.strip()[:50],
             episodes_text=reply,
             duration=duration,
             aspect_ratio=aspect_ratio,
+            style=chosen_style,
             owner_id=owner_id,
         )
+        sb_fb["video_style"] = video_style.strip()
+        sb_fb["genre"] = genre.strip()
+        return save_storyboard(sb_fb)
 
     eps: list[dict] = []
     for idx, item in enumerate(parsed.get("episodes") or [], 1):
@@ -292,7 +312,10 @@ def generate_storyboard_via_muse(
         "id": _new_sb_id(),
         "owner_id": int(owner_id) if owner_id is not None else None,
         "title": str(parsed.get("title") or premise[:50]).strip()[:80],
-        "style": str(parsed.get("style") or "Sinematik, detail tinggi").strip(),
+        "style": (f"{chosen_style}. " if chosen_style else "")
+                 + str(parsed.get("style") or "Sinematik, detail tinggi").strip(),
+        "video_style": video_style.strip(),
+        "genre": genre.strip(),
         "characters": str(parsed.get("characters") or "").strip(),
         "aspect_ratio": aspect_ratio or "16:9",
         "duration": duration,

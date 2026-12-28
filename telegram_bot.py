@@ -190,7 +190,9 @@ def _session_state(chat_id: int) -> dict:
                     **dict(loaded.get("video_opts") or {}),
                 },
                 "image_opts": dict(loaded.get("image_opts") or {"aspect_ratio": "1:1"}),
-                "sb_opts": dict(loaded.get("sb_opts") or {"num_episodes": 4, "duration": 10, "aspect_ratio": "9:16"}),
+                "sb_opts": {"num_episodes": 4, "duration": 10, "aspect_ratio": "9:16",
+                            "video_style": "", "genre": "",
+                            **dict(loaded.get("sb_opts") or {})},
                 "nar_opts": dict(loaded.get("nar_opts") or {"aspect_ratio": "9:16", "ai_bg_volume": 0.10}),
             }
             _USER_SESSIONS[sid] = sess
@@ -1980,6 +1982,19 @@ def _sb_opts_for(chat_id: int) -> dict:
     return _session_state(chat_id)["sb_opts"]
 
 
+_SB_VIDEO_STYLES = ["", "Film sinematik realistis", "Live action drama TV",
+                    "Animasi 3D", "Anime Jepang", "Kartun 2D",
+                    "Stop motion / claymation", "Motion comic / komik bergerak",
+                    "Dokumenter", "Vlog POV", "Found footage horor",
+                    "Iklan produk", "Video musik", "Berita / reportase",
+                    "Miniatur / diorama",
+                    "Wayang / animasi tradisional Indonesia",
+                    "Retro / vintage film lama"]
+_SB_GENRES = ["", "Komedi", "Drama", "Horor", "Aksi", "Romantis", "Fantasi",
+              "Sci-fi", "Misteri / thriller", "Sejarah / legenda",
+              "Edukasi anak", "Religi / motivasi", "Keluarga"]
+
+
 def _sb_ai_panel_content(chat_id: int) -> tuple[str, dict]:
     o = _sb_opts_for(chat_id)
     n_row = [{"text": f"{'✅ ' if o['num_episodes'] == n else ''}{n} Ep", "callback_data": f"sbopt:num:{n}"} for n in (3, 4, 5, 6)]
@@ -1989,10 +2004,15 @@ def _sb_ai_panel_content(chat_id: int) -> tuple[str, dict]:
         "✨ <b>Buat Storyboard Otomatis (AI)</b>\n\n"
         f"• Jumlah Episode: <b>{o['num_episodes']} Episode</b>\n"
         f"• Durasi per Episode: <b>{o['duration']} detik</b>\n"
-        f"• Rasio Video: <b>{o['aspect_ratio']}</b>\n\n"
+        f"• Rasio Video: <b>{o['aspect_ratio']}</b>\n"
+        f"• Gaya / Jenis Video: <b>{o.get('video_style') or 'Bebas — AI menentukan'}</b>\n"
+        f"• Genre Cerita: <b>{o.get('genre') or 'Bebas — AI menentukan'}</b>\n\n"
         "Pilih pengaturan di bawah, lalu kirimkan <b>ide / premis cerita</b> Anda (boleh sertakan <b>foto karakter</b> di pesan yang sama):"
     )
-    markup = {"inline_keyboard": [n_row, d_row, r_row, [{"text": "❌ Batal", "callback_data": "act:sb_menu"}]]}
+    markup = {"inline_keyboard": [n_row, d_row, r_row,
+              [{"text": "🎨 Ganti Gaya Video", "callback_data": "sbopt:style:next"},
+               {"text": "🎭 Ganti Genre", "callback_data": "sbopt:genre:next"}],
+              [{"text": "❌ Batal", "callback_data": "act:sb_menu"}]]}
     return text, markup
 
 
@@ -3411,6 +3431,16 @@ def _dispatch_callback(chat_id: int, msg_id: int | None, data: str):
             o["duration"] = int(val)
         elif key == "ar":
             o["aspect_ratio"] = val
+        elif key == "style":
+            cur = o.get("video_style") or ""
+            o["video_style"] = _SB_VIDEO_STYLES[
+                (_SB_VIDEO_STYLES.index(cur) + 1) % len(_SB_VIDEO_STYLES)
+                if cur in _SB_VIDEO_STYLES else 1]
+        elif key == "genre":
+            cur = o.get("genre") or ""
+            o["genre"] = _SB_GENRES[
+                (_SB_GENRES.index(cur) + 1) % len(_SB_GENRES)
+                if cur in _SB_GENRES else 1]
         _save_session_state(chat_id)
         txt, markup = _sb_ai_panel_content(chat_id)
         edit_text(chat_id, msg_id, txt, reply_markup=markup, parse_mode="HTML")
@@ -4015,6 +4045,8 @@ def _dispatch_message(msg: dict, chat_id: int, user_id: int | None, msg_id: int 
                 num_episodes=o["num_episodes"],
                 duration=o["duration"],
                 aspect_ratio=o["aspect_ratio"],
+                video_style=o.get("video_style") or "",
+                genre=o.get("genre") or "",
                 timeout=CFG.chat_timeout + 30,
                 owner_id=_sid(chat_id),
             )
