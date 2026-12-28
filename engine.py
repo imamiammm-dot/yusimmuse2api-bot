@@ -1976,7 +1976,10 @@ class MuseEngine:
         r"(?:rolling\s*24[\s-]*h(?:our)?|daily|24[\s-]*h(?:our)?)\s*(?:video\s*)?(?:quota|limit|allowance|credits?)\s*(?:is\s*)?(?:exhausted|reached|used\s*up|exceeded|depleted)|"
         r"quota\s*(?:is\s*)?(?:exhausted|exceeded|reached|depleted|used\s*up)|"
         r"out\s*of\s*(?:credits?|quota)|\blimit\s*reached\b|"
-        r"(?:kuota|batas|kredit|limit)\s*(?:video|harian|24\s*jam)?\s*(?:sudah\s*)?(?:habis|tercapai|penuh|terlewati))",
+        r"(?:kuota|batas|kredit|limit)\s*(?:video|harian|24\s*jam)?\s*(?:sudah\s*)?(?:habis|tercapai|penuh|terlewati)|"
+        r"(?:batas|limit|kuota)[^。！？!?\n]{0,40}(?:7\s*hari|mingguan|seminggu)[^。！？!?\n]{0,40}(?:tercapai|habis|penuh|terlewati|dibatasi)|"
+        r"(?:7\s*hari|mingguan)[^。！？!?\n]{0,40}(?:batas|limit|kuota)[^。！？!?\n]{0,30}(?:tercapai|habis|penuh)|"
+        r"(?:7[-\s]*day|weekly)\s*(?:video\s*)?(?:quota|limit|allowance)\s*(?:is\s*|has\s+been\s*)?(?:exhausted|reached|used\s*up|exceeded))",
         re.I,
     )
 

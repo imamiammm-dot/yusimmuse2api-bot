@@ -313,6 +313,7 @@ class Store:
                     a["video_cooldown_until"] = 0
                     a["video_cooldown_reason"] = ""
                     a["video_quota_streak"] = 0
+                    a["video_quota7d_streak"] = 0
                     a["video_timeout_streak"] = 0
                     break
             _write(self.cfg.accounts_file, self.accounts)
@@ -328,7 +329,17 @@ class Store:
                 a["video_timestamps"] = vts
                 rolling_wake = (min(vts) + self.VIDEO_WINDOW_SEC + self.VIDEO_QUOTA_BUFFER_SEC) if vts else 0
 
-                if mode == "quota":
+                if mode == "quota7d":
+                    # Batas video 7 hari: singkirkan dari antrian generate.
+                    # Waktu reset pastinya tidak diketahui, jadi parkir
+                    # bertahap 1 -> 2 -> 4 -> 7 hari; kalau saat dicoba lagi
+                    # masih kena batas, parkirnya makin lama sampai batas
+                    #nya benar-benar habis. Sukses video mereset streak.
+                    streak = int(a.get("video_quota7d_streak") or 0) + 1
+                    a["video_quota7d_streak"] = streak
+                    park = (86400, 2 * 86400, 4 * 86400, 7 * 86400)[min(streak - 1, 3)]
+                    until = now + park
+                elif mode == "quota":
                     streak = int(a.get("video_quota_streak") or 0) + 1
                     a["video_quota_streak"] = streak
                     esc = (3600, 7200, 14400, 21600)[min(streak - 1, 3)]
@@ -354,7 +365,12 @@ class Store:
                 wake_str = time.strftime("%H:%M", time.localtime(until))
                 tag = "额度冷却" if mode == "quota" else "超时冷却"
                 a["ok"] = True
-                a["note"] = f"⏳ 视频{tag}至 {wake_str}（24h已出 {len(vts)} 条）: {(reason or '')[:140]}"
+                if mode == "quota7d":
+                    wake_full = time.strftime("%d %b %H:%M", time.localtime(until))
+                    a["note"] = (f"⏳ Batas video 7 hari: akun disingkirkan dari "
+                                 f"antrian generate sampai {wake_full}: {(reason or '')[:120]}")
+                else:
+                    a["note"] = f"⏳ 视频{tag}至 {wake_str}（24h已出 {len(vts)} 条）: {(reason or '')[:140]}"
                 a["checked_at"] = now
                 break
             _write(self.cfg.accounts_file, self.accounts)
@@ -369,6 +385,7 @@ class Store:
                     a["video_cooldown_until"] = 0
                     a["video_cooldown_reason"] = ""
                     a["video_quota_streak"] = 0
+                    a["video_quota7d_streak"] = 0
                     a["video_timeout_streak"] = 0
                     a["video_cooldown_cleared_at"] = now
                     if (a.get("note") or "").startswith("⏳ 视频"):

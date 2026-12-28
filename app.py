@@ -1526,6 +1526,19 @@ def _is_region_restricted_error(exc: BaseException | None) -> bool:
     return isinstance(exc, MuseModelRefusalError) and bool(_REGION_RESTRICTED_RE.search(str(exc)))
 
 
+_VIDEO_QUOTA_7D_RE = re.compile(
+    r"(?:batas|limit|kuota)[^\n]{0,60}(?:7\s*hari|mingguan|seminggu)[^\n]{0,60}(?:tercapai|habis|penuh|terlewati)|"
+    r"(?:7\s*hari|mingguan)[^\n]{0,60}(?:batas|limit|kuota)[^\n]{0,40}(?:tercapai|habis|penuh)|"
+    r"(?:7[-\s]*day|weekly)\s*(?:video\s*)?(?:quota|limit|allowance)\s*(?:is\s*|has\s+been\s*)?(?:exhausted|reached|used\s*up|exceeded)|"
+    r"7\s*天[^\n]{0,30}(?:额度|限额|上限)[^\n]{0,20}(?:耗尽|用完|达到|已满)",
+    re.I,
+)
+
+
+def _is_video_quota_7d_error(exc: BaseException | None) -> bool:
+    return exc is not None and bool(_VIDEO_QUOTA_7D_RE.search(str(exc)))
+
+
 def _run_generation_locked(prompt: str, kind: str, timeout: int,
                     account_id: str | None = None, on_progress=None,
                     reference_image: str | None = None,
@@ -1570,7 +1583,9 @@ def _run_generation_locked(prompt: str, kind: str, timeout: int,
             attempt += 1
             busy = isinstance(last_exc, MuseServiceBusyError)
             region_hit = _is_region_restricted_error(last_exc)
-            quota_hit = isinstance(last_exc, MuseQuotaExhaustedError) or region_hit
+            quota7d_hit = _is_video_quota_7d_error(last_exc)
+            quota_hit = (isinstance(last_exc, MuseQuotaExhaustedError)
+                         or region_hit or quota7d_hit)
             if busy:
                 first_busy = first_busy or last_exc
             if busy and busy_used < BUSY_RETRIES:
@@ -1584,7 +1599,8 @@ def _run_generation_locked(prompt: str, kind: str, timeout: int,
             if cancelled():
                 raise MuseCancelledError("另一路并行生成已先出片，本路已取消")
             # Preserve the original failure, including a refusal at the deadline boundary.
-            if (isinstance(last_exc, MuseModelRefusalError) and not region_hit) or time.monotonic() >= deadline:
+            if (isinstance(last_exc, MuseModelRefusalError)
+                    and not region_hit and not quota7d_hit) or time.monotonic() >= deadline:
                 if last_exc is not None:
                     break
                 raise MuseGenerationError("生成时限已到（不含排队时间），已停止等待")
@@ -1682,6 +1698,18 @@ def _record_generation_failure(cur_acc: dict, exc: Exception, kind: str = "video
         if kind == "video":
             store.mark_video_cooldown(cur_acc["id"], msg, mode="quota")
         store.mark(cur_acc["id"], True, msg)
+        try:
+            engine.reset_thread()
+        except Exception:
+            pass
+        return exc
+    if kind == "video" and _is_video_quota_7d_error(exc):
+        # Kena batas video 7 hari: singkirkan akun dari antrian generate
+        # (parkir bertahap sampai batasnya habis), retry pakai akun lain.
+        until = store.mark_video_cooldown(cur_acc["id"], str(exc), mode="quota7d")
+        log.warning("【Batas 7 hari】akun %s disingkirkan dari antrian generate "
+                    "sampai %s", cur_acc["id"],
+                    time.strftime("%d %b %H:%M", time.localtime(until)))
         try:
             engine.reset_thread()
         except Exception:
