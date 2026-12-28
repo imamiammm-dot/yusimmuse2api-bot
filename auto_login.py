@@ -85,6 +85,84 @@ def _parse_iso_ts(val: str | None) -> float | None:
         return None
 
 
+_INBOX_ADDRESS_RE = re.compile(
+    r"^[A-Za-z0-9._%+\-]{1,64}@([A-Za-z0-9\-]+(?:\.[A-Za-z0-9\-]+)+)$")
+
+
+def validate_inbox_address(address: str) -> str:
+    """Validasi alamat inbox: format email + domain xzm.web.id saja.
+
+    Agar fitur inbox tidak jadi proxy inbox sembarang, domain di luar
+    xzm.web.id (dan subdomainnya) ditolak dengan ValueError.
+    """
+    addr = (address or "").strip()
+    m = _INBOX_ADDRESS_RE.match(addr)
+    if not m:
+        raise ValueError("Alamat email tidak valid. Contoh: nama@xzm.web.id")
+    domain = m.group(1).lower()
+    if domain != "xzm.web.id" and not domain.endswith(".xzm.web.id"):
+        raise ValueError("Inbox hanya bisa dicek untuk alamat @xzm.web.id.")
+    local = addr.rsplit("@", 1)[0]
+    return f"{local}@{domain}"
+
+
+def _strip_html_tags(text: str) -> str:
+    text = re.sub(r"(?is)<(script|style)[^>]*>.*?</\1>", " ", text)
+    text = re.sub(r"(?i)<br\s*/?>", "\n", text)
+    text = re.sub(r"(?i)</(p|div|tr|li|h[1-6])>", "\n", text)
+    text = re.sub(r"<[^>]+>", " ", text)
+    text = html_lib.unescape(text)
+    text = re.sub(r"[ \t]+", " ", text)
+    return re.sub(r"\n{3,}", "\n\n", text).strip()
+
+
+def normalize_inbox_message(raw) -> dict:
+    """Normalisasi satu pesan mail.xzm.web.id ke bentuk tetap."""
+    if not isinstance(raw, dict):
+        raw = {"body": str(raw)}
+    sender = (raw.get("from") or raw.get("sender")
+              or raw.get("from_address") or raw.get("fromAddress") or "")
+    if isinstance(sender, dict):
+        name = str(sender.get("name") or "").strip()
+        addr = str(sender.get("address") or sender.get("email") or "").strip()
+        sender = f"{name} <{addr}>" if name and addr else (addr or name)
+    body = (raw.get("body") or raw.get("text") or raw.get("plain")
+            or raw.get("textBody") or raw.get("text_body") or "")
+    if not body:
+        html_body = raw.get("html") or raw.get("htmlBody") or raw.get("html_body") or ""
+        body = _strip_html_tags(str(html_body)) if html_body else ""
+    elif re.search(r"<[a-zA-Z][^>]*>", str(body)):
+        body = _strip_html_tags(str(body))
+    received = (raw.get("received_at") or raw.get("receivedAt")
+                or raw.get("date") or raw.get("timestamp")
+                or raw.get("created_at") or raw.get("createdAt") or "")
+    return {
+        "id": str(raw.get("id") or raw.get("message_id")
+                  or raw.get("messageId") or ""),
+        "from": str(sender),
+        "subject": str(raw.get("subject") or raw.get("title") or ""),
+        "body": str(body)[:20000],
+        "received_at": received,
+    }
+
+
+def inbox_sort_key(msg: dict) -> float:
+    """Kunci urut terbaru-dulu dari received_at (epoch atau ISO)."""
+    val = msg.get("received_at")
+    if isinstance(val, (int, float)):
+        return float(val) / 1000.0 if val > 1e12 else float(val)
+    text = str(val or "").strip()
+    if not text:
+        return 0.0
+    try:
+        num = float(text)
+        return num / 1000.0 if num > 1e12 else num
+    except ValueError:
+        pass
+    ts = _parse_iso_ts(text)
+    return ts if ts is not None else 0.0
+
+
 class TempMailClient:
     """Klien API untuk mail.xzm.web.id."""
 
@@ -125,6 +203,17 @@ class TempMailClient:
         r.raise_for_status()
         data = r.json()
         return data if isinstance(data, list) else []
+
+    def get_inbox(self, address: str, limit: int = 100) -> list[dict]:
+        """Ambil inbox ternormalisasi, urut terbaru dulu.
+
+        Alamat divalidasi dulu (hanya @xzm.web.id / subdomainnya).
+        """
+        addr = validate_inbox_address(address)
+        messages = [normalize_inbox_message(m)
+                    for m in (self.get_messages(addr) or [])]
+        messages.sort(key=inbox_sort_key, reverse=True)
+        return messages[:limit]
 
     def snapshot_seen(self, address: str) -> set[str]:
         """Ambil semua ID pesan yang sudah ada sebelum login dimulai."""

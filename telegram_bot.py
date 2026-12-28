@@ -34,7 +34,14 @@ import uuid
 import requests
 
 from config import CFG
-from auto_login import AutoLoginError, TempMailClient, auto_login_muse, parse_proxy_string
+from auto_login import (
+    AutoLoginError,
+    TempMailClient,
+    auto_login_muse,
+    extract_otp,
+    parse_proxy_string,
+    validate_inbox_address,
+)
 from proxy import public_proxy
 import bot_access
 import gdrive_sync
@@ -278,6 +285,7 @@ def _main_menu_markup(chat_id: int | None = None) -> dict:
         ],
     ]
     if chat_id is not None and _is_admin_ctx(chat_id):
+        rows.insert(1, [{"text": "📥 Cek Inbox Email", "callback_data": "act:inbox_prompt"}])
         pending_cnt = sum(1 for u in bot_access.list_users() if u.get("effective_status") == "pending")
         lbl = f"💳 Kelola Billing & Akses ({pending_cnt} pending)" if pending_cnt else "💳 Kelola Billing & Akses"
         rows.append([{"text": lbl, "callback_data": "act:bill_menu"}])
@@ -1192,15 +1200,14 @@ def handle_newmail(chat_id: int, msg_id: int | None = None, arg: str = "", edit_
             "Inbox: <code>mail.xzm.web.id</code>\n\n"
             "Klik tombol di bawah untuk langsung login ke <b>muse.ai</b> dengan OTP otomatis:"
         )
-        markup = {
-            "inline_keyboard": [
-                [{"text": f"⚡ Login Pakai {addr}", "callback_data": f"login:{addr}"}],
-                [
-                    {"text": "🎲 Buat Email Lain", "callback_data": "act:newmail"},
-                    {"text": "🏠 Menu Utama", "callback_data": "act:menu"},
-                ],
-            ]
-        }
+        rows = [[{"text": f"⚡ Login Pakai {addr}", "callback_data": f"login:{addr}"}]]
+        if addr and _is_admin_ctx(chat_id):
+            rows.append([{"text": "📥 Cek Inbox", "callback_data": f"inbox:{addr}"}])
+        rows.append([
+            {"text": "🎲 Buat Email Lain", "callback_data": "act:newmail"},
+            {"text": "🏠 Menu Utama", "callback_data": "act:menu"},
+        ])
+        markup = {"inline_keyboard": rows}
         if edit_msg_id:
             edit_text(chat_id, edit_msg_id, text, reply_markup=markup, parse_mode="HTML")
         else:
@@ -1211,6 +1218,83 @@ def handle_newmail(chat_id: int, msg_id: int | None = None, arg: str = "", edit_
             edit_text(chat_id, edit_msg_id, err, reply_markup=_back_menu_markup())
         else:
             send_text(chat_id, err, reply_to=msg_id, reply_markup=_back_menu_markup())
+
+
+def _inbox_markup(addr: str) -> dict:
+    return {
+        "inline_keyboard": [
+            [
+                {"text": "🔄 Refresh Inbox", "callback_data": f"inbox:{addr}"},
+                {"text": "⚡ Login Pakai Email Ini", "callback_data": f"login:{addr}"},
+            ],
+            [
+                {"text": "📧 Buat Email Lain", "callback_data": "act:newmail"},
+                {"text": "🏠 Menu Utama", "callback_data": "act:menu"},
+            ],
+        ]
+    }
+
+
+def handle_inbox_prompt(chat_id: int, edit_msg_id: int | None = None):
+    if not _is_admin_ctx(chat_id):
+        send_text(chat_id, "⛔ Fitur inbox hanya untuk admin bot.")
+        return
+    PENDING_ACTION[chat_id] = "inbox"
+    text = (
+        "📥 <b>Cek Inbox Email</b>\n\n"
+        "Kirim alamat email <code>@xzm.web.id</code> yang mau dicek inboxnya, "
+        "mis. <code>akun1@xzm.web.id</code>:"
+    )
+    if edit_msg_id:
+        edit_text(chat_id, edit_msg_id, text, reply_markup=_cancel_markup(), parse_mode="HTML")
+    else:
+        send_text(chat_id, text, reply_markup=_cancel_markup(), parse_mode="HTML")
+
+
+def handle_inbox(chat_id: int, address: str, msg_id: int | None = None,
+                 edit_msg_id: int | None = None):
+    """Tampilkan inbox mail.xzm.web.id (admin bot saja, domain xzm.web.id)."""
+    if not _is_admin_ctx(chat_id):
+        send_text(chat_id, "⛔ Fitur inbox hanya untuk admin bot.", reply_to=msg_id)
+        return
+    try:
+        addr = validate_inbox_address(address)
+    except ValueError as exc:
+        send_text(chat_id, f"❌ {_esc(exc)}", reply_to=msg_id, parse_mode="HTML")
+        return
+    try:
+        messages = TempMailClient().get_inbox(addr, limit=5)
+    except Exception as exc:
+        err = f"❌ Gagal mengambil inbox <code>{_esc(addr)}</code> dari mail.xzm.web.id: {_esc(exc)}"
+        if edit_msg_id:
+            edit_text(chat_id, edit_msg_id, err, reply_markup=_inbox_markup(addr), parse_mode="HTML")
+        else:
+            send_text(chat_id, err, reply_to=msg_id, reply_markup=_inbox_markup(addr), parse_mode="HTML")
+        return
+    lines = [f"📥 <b>Inbox</b> <code>{_esc(addr)}</code>", ""]
+    if not messages:
+        lines.append("Belum ada email masuk. Tekan 🔄 Refresh Inbox untuk cek lagi.")
+    for i, m in enumerate(messages, 1):
+        lines.append(f"<b>{i}. {_esc(m.get('subject') or '(tanpa subjek)')}</b>")
+        if m.get("from"):
+            lines.append(f"Dari: {_esc(m['from'])}")
+        if m.get("received_at"):
+            lines.append(f"Waktu: {_esc(m['received_at'])}")
+        code = extract_otp(m.get("subject") or "", m.get("body") or "")
+        if code:
+            lines.append(f"🔑 <b>Kode: <code>{_esc(code)}</code></b>")
+        body = (m.get("body") or "").strip()
+        if body:
+            snippet = body[:500] + ("…" if len(body) > 500 else "")
+            lines.append(_esc(snippet))
+        lines.append("")
+    text = "\n".join(lines).strip()
+    if len(text) > 4000:
+        text = text[:3990] + "…"
+    if edit_msg_id:
+        edit_text(chat_id, edit_msg_id, text, reply_markup=_inbox_markup(addr), parse_mode="HTML")
+    else:
+        send_text(chat_id, text, reply_to=msg_id, reply_markup=_inbox_markup(addr), parse_mode="HTML")
 
 
 EMAIL_RE = re.compile(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}")
@@ -3302,6 +3386,10 @@ def _dispatch_callback(chat_id: int, msg_id: int | None, data: str):
         handle_accounts(chat_id, edit_msg_id=msg_id)
     elif data == "act:newmail":
         handle_newmail(chat_id, edit_msg_id=msg_id)
+    elif data == "act:inbox_prompt":
+        handle_inbox_prompt(chat_id, edit_msg_id=msg_id)
+    elif data.startswith("inbox:"):
+        handle_inbox(chat_id, data.split(":", 1)[1], edit_msg_id=msg_id)
     elif data == "act:login_prompt":
         PENDING_ACTION[chat_id] = "login"
         edit_text(
@@ -3766,6 +3854,7 @@ def _dispatch_callback(chat_id: int, msg_id: int | None, data: str):
             msg_id,
             "❓ <b>Panduan Singkat</b>\n\n"
             "• <b>Buat Email + Login</b>: Klik <i>Buat Email Baru</i> lalu klik <i>Login Pakai Email</i> — OTP dari <code>mail.xzm.web.id</code> diambil otomatis.\n"
+            "• <b>Cek Inbox</b> (admin): Klik <i>📥 Cek Inbox Email</i> atau ketik <code>/inbox nama@xzm.web.id</code> untuk melihat email masuk &amp; kodenya.\n"
             "• <b>Chat</b>: Langsung ketik pesan atau kirim foto dengan caption.\n"
             "• <b>Gambar / Video</b>: Klik tombol atau ketik <code>/img ...</code> & <code>/video ...</code>.",
             reply_markup=_back_menu_markup(),
@@ -3956,6 +4045,11 @@ def _dispatch_message(msg: dict, chat_id: int, user_id: int | None, msg_id: int 
             handle_accounts(chat_id, msg_id=msg_id)
         elif cmd == "/newmail":
             handle_newmail(chat_id, msg_id=msg_id, arg=arg)
+        elif cmd == "/inbox":
+            if arg.strip():
+                handle_inbox(chat_id, arg.strip(), msg_id=msg_id)
+            else:
+                handle_inbox_prompt(chat_id)
         elif cmd == "/login":
             handle_login(chat_id, msg_id, arg)
         elif cmd == "/img":
@@ -4028,6 +4122,10 @@ def _dispatch_message(msg: dict, chat_id: int, user_id: int | None, msg_id: int 
         return
     if pending == "login" and text:
         handle_login(chat_id, msg_id, text)
+        return
+    if pending == "inbox" and text:
+        emails = _extract_emails(text)
+        handle_inbox(chat_id, emails[0] if emails else text, msg_id=msg_id)
         return
     if pending == "img" and (text or image_url):
         handle_image(chat_id, msg_id, text, image_data_url=image_url)
@@ -4264,6 +4362,7 @@ def _register_bot_commands():
                 "commands": [
                     {"command": "menu", "description": "Buka panel tombol utama"},
                     {"command": "newmail", "description": "Buat email @xzm.web.id baru"},
+                    {"command": "inbox", "description": "Cek inbox email @xzm.web.id (admin)"},
                     {"command": "login", "description": "Login otomatis muse.ai (OTP otomatis)"},
                     {"command": "accounts", "description": "Lihat daftar akun muse2api"},
                     {"command": "img", "description": "Buat gambar (Muse Image 2)"},
