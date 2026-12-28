@@ -34,14 +34,7 @@ import uuid
 import requests
 
 from config import CFG
-from auto_login import (
-    AutoLoginError,
-    TempMailClient,
-    auto_login_muse,
-    extract_otp,
-    parse_proxy_string,
-    validate_inbox_address,
-)
+from auto_login import AutoLoginError, TempMailClient, auto_login_muse, parse_proxy_string
 from proxy import public_proxy
 import bot_access
 import gdrive_sync
@@ -64,10 +57,98 @@ _STATE_LOCK = threading.RLock()
 _THREAD_CTX = threading.local()
 _USER_SESSIONS: dict[int, dict] = {}
 ACTIVE_JOBS: dict[str, dict] = {}
+PENDING_CHAT_PHOTO: dict[int, dict] = {}
+PENDING_CHAT_AUDIO: dict[int, dict] = {}
+REF_PHOTO_BUFFERS: dict[int, list[str]] = {}
+_MEDIA_GROUPS: dict[str, dict] = {}
+JOBS_STATE_FILE = os.path.join(CFG.data_dir, "bot_active_jobs.json")
 MAX_HISTORY = 12
+MAX_REF_PHOTOS = 5
 
 
-def _new_job(chat_id: int, kind: str, title: str) -> dict:
+def _persist_active_jobs():
+    """Simpan daftar job aktif ke disk agar bisa dilaporkan saat bot restart."""
+    try:
+        os.makedirs(os.path.dirname(JOBS_STATE_FILE), exist_ok=True)
+        with _STATE_LOCK:
+            payload = [
+                {
+                    "id": j.get("id"),
+                    "owner_id": j.get("owner_id"),
+                    "chat_id": j.get("chat_id"),
+                    "kind": j.get("kind"),
+                    "title": j.get("title"),
+                    "target_id": j.get("target_id") or "",
+                    "started_at": j.get("started_at") or 0,
+                }
+                for j in ACTIVE_JOBS.values()
+            ]
+        tmp = JOBS_STATE_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(payload, f, ensure_ascii=False, indent=2)
+        os.replace(tmp, JOBS_STATE_FILE)
+    except Exception:
+        pass
+
+
+def _recover_interrupted_jobs():
+    """Laporkan proses yang terputus akibat server/bot restart dan beri tombol lanjut."""
+    if not os.path.isfile(JOBS_STATE_FILE):
+        return
+    try:
+        with open(JOBS_STATE_FILE, encoding="utf-8") as f:
+            stale = json.load(f) or []
+    except Exception:
+        stale = []
+    try:
+        os.remove(JOBS_STATE_FILE)
+    except OSError:
+        pass
+    if not isinstance(stale, list) or not stale:
+        return
+
+    by_chat: dict[int, list[dict]] = {}
+    for item in stale:
+        if isinstance(item, dict) and item.get("chat_id"):
+            by_chat.setdefault(int(item["chat_id"]), []).append(item)
+
+    for cid, items in by_chat.items():
+        lines = [
+            f"• <b>{_esc(it.get('title') or it.get('kind') or 'Tugas')}</b>"
+            for it in items[:8]
+        ]
+        rows = []
+        seen_btn = set()
+        for it in items:
+            kind = it.get("kind") or ""
+            tid = it.get("target_id") or ""
+            if tid and kind.startswith("sb") and ("sb", tid) not in seen_btn:
+                seen_btn.add(("sb", tid))
+                rows.append([
+                    {"text": "⚡ Lanjut Render Storyboard", "callback_data": f"sb_auto:{tid}"},
+                    {"text": "📖 Buka", "callback_data": f"sb_view:{tid}"},
+                ])
+            elif tid and kind.startswith("nar") and ("nar", tid) not in seen_btn:
+                seen_btn.add(("nar", tid))
+                rows.append([
+                    {"text": "⚡ Lanjut Render Narasi", "callback_data": f"nar_auto:{tid}"},
+                    {"text": "🎙 Buka", "callback_data": f"nar_view:{tid}"},
+                ])
+        rows.append([{"text": "🏠 Menu Utama", "callback_data": "act:menu"}])
+        try:
+            send_text(
+                cid,
+                "⚠️ <b>Bot/Server Baru Saja Restart</b>\n\n"
+                "Proses berikut sempat terhenti saat restart (hasil episode/segmen sebelumnya tetap tersimpan):\n"
+                + "\n".join(lines),
+                reply_markup={"inline_keyboard": rows},
+                parse_mode="HTML",
+            )
+        except Exception:
+            pass
+
+
+def _new_job(chat_id: int, kind: str, title: str, target_id: str = "") -> dict:
     job_id = uuid.uuid4().hex[:10]
     job = {
         "id": job_id,
@@ -75,12 +156,14 @@ def _new_job(chat_id: int, kind: str, title: str) -> dict:
         "chat_id": int(chat_id),
         "kind": kind,
         "title": (title or kind)[:48],
+        "target_id": target_id,
         "cancel_event": threading.Event(),
         "task_id": "",
         "started_at": int(time.time()),
     }
     with _STATE_LOCK:
         ACTIVE_JOBS[job_id] = job
+    _persist_active_jobs()
     return job
 
 
@@ -89,6 +172,7 @@ def _finish_job(job: dict | None):
         return
     with _STATE_LOCK:
         ACTIVE_JOBS.pop(job["id"], None)
+    _persist_active_jobs()
 
 
 def _list_active_jobs_for(chat_id: int) -> list[dict]:
@@ -197,10 +281,16 @@ def _session_state(chat_id: int) -> dict:
                     **dict(loaded.get("video_opts") or {}),
                 },
                 "image_opts": dict(loaded.get("image_opts") or {"aspect_ratio": "1:1"}),
-                "sb_opts": {"num_episodes": 4, "duration": 10, "aspect_ratio": "9:16",
-                            "video_style": "", "genre": "",
-                            **dict(loaded.get("sb_opts") or {})},
+                "sb_opts": {
+                    "num_episodes": 4,
+                    "duration": 10,
+                    "aspect_ratio": "9:16",
+                    "video_style": "",
+                    "genre": "",
+                    **dict(loaded.get("sb_opts") or {}),
+                },
                 "nar_opts": dict(loaded.get("nar_opts") or {"aspect_ratio": "9:16", "ai_bg_volume": 0.10}),
+                "recent_emails": list(loaded.get("recent_emails") or [])[:5],
             }
             _USER_SESSIONS[sid] = sess
         return sess
@@ -285,7 +375,6 @@ def _main_menu_markup(chat_id: int | None = None) -> dict:
         ],
     ]
     if chat_id is not None and _is_admin_ctx(chat_id):
-        rows.insert(1, [{"text": "📥 Cek Inbox Email", "callback_data": "act:inbox_prompt"}])
         pending_cnt = sum(1 for u in bot_access.list_users() if u.get("effective_status") == "pending")
         lbl = f"💳 Kelola Billing & Akses ({pending_cnt} pending)" if pending_cnt else "💳 Kelola Billing & Akses"
         rows.append([{"text": lbl, "callback_data": "act:bill_menu"}])
@@ -855,8 +944,159 @@ def handle_status(chat_id: int, msg_id: int | None = None, edit_msg_id: int | No
 
 
 def _is_region_restricted_account(acc: dict) -> bool:
+    if acc.get("region_restricted"):
+        return True
     txt = f"{acc.get('note') or ''} {acc.get('video_cooldown_reason') or ''}"
-    return bool(re.search(r"REGION_RESTRICTED|国家/地区暂不支持|不支持视频生成|region.*not supported", txt, re.I))
+    return bool(re.search(
+        r"REGION_RESTRICTED|国家/地区暂不支持|不支持视频生成|"
+        r"region.*not\s+(?:available|supported)|"
+        r"(?:menolak|dibatasi|tidak|belum)[^\n]{0,120}(?:negara|wilayah)",
+        txt,
+        re.I,
+    ))
+
+
+def _global_admin_headers() -> dict[str, str]:
+    h = {"Content-Type": "application/json"}
+    if CFG.api_key:
+        h["Authorization"] = f"Bearer {CFG.api_key}"
+    return h
+
+
+def _get_region_restricted_accounts(chat_id: int | None = None, include_all_for_admin: bool = False) -> list[dict]:
+    try:
+        hdrs = _global_admin_headers() if (include_all_for_admin and chat_id is not None and _is_admin_ctx(chat_id)) else _auth_headers(chat_id)
+        ar = requests.get(f"{API_BASE}/admin/accounts", headers=hdrs, timeout=10)
+        if ar.ok:
+            return [a for a in (ar.json().get("accounts") or []) if _is_region_restricted_account(a)]
+    except Exception:
+        pass
+    return []
+
+
+def _build_region_restricted_alert(restricted_accs: list[dict], include_extra_buttons: list[list[dict]] | None = None) -> tuple[str, dict]:
+    acc_lines = "\n".join(
+        f"• <b>{html.escape(str(a.get('label') or a.get('id')))}</b> (<code>{a.get('id')}</code>)"
+        for a in restricted_accs
+    )
+    extra = (
+        f"\n\n🚫 <b>Akun terkena pembatasan region:</b>\n{acc_lines}\n"
+        "💡 <i>Saran: hapus akun yang terkena pembatasan region atau ganti server VPN.</i>"
+        if restricted_accs
+        else "\n\n💡 <i>Saran: hapus akun yang terkena pembatasan region di menu Akun atau ganti server VPN.</i>"
+    )
+    rows = []
+    for a in restricted_accs[:4]:
+        aid = a.get("id") or ""
+        lbl = str(a.get("label") or aid)
+        rows.append([
+            {"text": f"🗑 Hapus {lbl[:14]}", "callback_data": f"del_acc:{aid}"},
+            {"text": "🛡 Abaikan Flag", "callback_data": f"clr_reg:{aid}"},
+        ])
+    if len(restricted_accs) > 1:
+        rows.append([
+            {"text": "🗑 Hapus Semua Region", "callback_data": "del_acc_region"},
+            {"text": "🛡 Abaikan Semua", "callback_data": "clr_acc_region"},
+        ])
+    if include_extra_buttons:
+        rows.extend(include_extra_buttons)
+    else:
+        rows.append([{"text": "👥 Daftar Akun", "callback_data": "act:accounts"}, {"text": "🏠 Menu Utama", "callback_data": "act:menu"}])
+    return extra, {"inline_keyboard": rows}
+
+
+def _format_cooldown_tag(acc: dict, now: float | None = None) -> str:
+    cur = now if now is not None else time.time()
+    until = int(acc.get("video_cooldown_until") or 0)
+    if until <= cur:
+        return ""
+    reason = f"{acc.get('video_cooldown_reason') or ''} {acc.get('note') or ''}".lower()
+    if "7 hari" in reason or "7-day" in reason or "weekly" in reason or "mingguan" in reason:
+        return f" ⏳Parkir7h({time.strftime('%d/%m %H:%M', time.localtime(until))})"
+    return f" ⏳Cooldown({time.strftime('%H:%M', time.localtime(until))})"
+
+
+def _health_check_enabled() -> bool:
+    return os.environ.get("MUSE2API_AUTO_HEALTH_CHECK", "1").strip() != "0"
+
+
+def _run_account_health_check(force_notify: bool = False, notify_chat_id: int | None = None) -> str:
+    """Jalankan keepalive + audit jumlah akun sehat & blokir region."""
+    try:
+        requests.post(f"{API_BASE}/admin/accounts/keepalive-all", headers=_global_admin_headers(), timeout=120)
+    except Exception:
+        pass
+    try:
+        r = requests.get(f"{API_BASE}/admin/accounts", headers=_global_admin_headers(), timeout=20)
+        r.raise_for_status()
+        accs = r.json().get("accounts") or []
+    except Exception as exc:
+        msg = f"❌ Gagal cek kesehatan akun: {exc}"
+        if force_notify and notify_chat_id:
+            send_text(notify_chat_id, msg)
+        return msg
+
+    now = time.time()
+    total = len(accs)
+    err_accs = [a for a in accs if a.get("ok") is False]
+    reg_accs = [a for a in accs if _is_region_restricted_account(a)]
+    cooling_accs = [a for a in accs if (a.get("video_cooldown_until") or 0) > now and a not in reg_accs]
+    ready_video = [
+        a for a in accs
+        if a.get("enabled", True) and a.get("ok") is not False
+        and not _is_region_restricted_account(a)
+        and (a.get("video_cooldown_until") or 0) <= now
+    ]
+    summary = (
+        f"🩺 <b>Laporan Kesehatan Akun muse2api</b>\n\n"
+        f"• Total akun: <b>{total}</b>\n"
+        f"• Siap video sekarang: <b>{len(ready_video)}</b>\n"
+        f"• Parkir / Cooldown: <b>{len(cooling_accs)}</b>\n"
+        f"• Perlu Login Ulang (ERR): <b>{len(err_accs)}</b>\n"
+        f"• Blokir Region: <b>{len(reg_accs)}</b>"
+    )
+    needs_attention = bool(err_accs or reg_accs or (total > 0 and len(ready_video) <= 1))
+    target_cid = notify_chat_id or (bot_access.get_admin_id() if (force_notify or needs_attention) else 0)
+    if target_cid:
+        rows = [[{"text": "👥 Kelola Akun", "callback_data": "act:accounts"}]]
+        if reg_accs:
+            rows.append([
+                {"text": f"🗑 Hapus {len(reg_accs)} Region", "callback_data": "del_acc_region"},
+                {"text": "🛡 Abaikan Flag", "callback_data": "clr_acc_region"},
+            ])
+        try:
+            send_text(target_cid, summary, reply_markup={"inline_keyboard": rows}, parse_mode="HTML")
+        except Exception:
+            pass
+    return summary
+
+
+_HEALTH_SCHED_LOCK = threading.Lock()
+_HEALTH_SCHED_STARTED = False
+
+
+def _start_health_scheduler():
+    global _HEALTH_SCHED_STARTED
+    with _HEALTH_SCHED_LOCK:
+        if _HEALTH_SCHED_STARTED:
+            return
+        _HEALTH_SCHED_STARTED = True
+    interval = max(1800, int(os.environ.get("MUSE2API_HEALTH_CHECK_INTERVAL_SEC", "14400") or 14400))
+
+    def _loop():
+        time.sleep(120)
+        while True:
+            try:
+                if _health_check_enabled():
+                    with _STATE_LOCK:
+                        busy = bool(ACTIVE_JOBS)
+                    if not busy:
+                        _run_account_health_check(force_notify=False)
+            except Exception:
+                pass
+            time.sleep(interval)
+
+    threading.Thread(target=_loop, daemon=True, name="muse-health-sched").start()
 
 
 def handle_accounts(chat_id: int, msg_id: int | None = None, edit_msg_id: int | None = None):
@@ -879,27 +1119,55 @@ def handle_accounts(chat_id: int, msg_id: int | None = None, edit_msg_id: int | 
             else:
                 send_text(chat_id, msg, reply_to=msg_id, reply_markup=markup, parse_mode="HTML")
             return
-        lines = ["👥 <b>Daftar Akun muse2api</b>\n"]
+        lines = [f"👥 <b>Daftar Akun muse2api ({len(accs)} akun)</b>\n"]
         del_btns = []
-        region_restricted_count = 0
-        for a in accs:
+        region_restricted_accs = []
+        now_ts = time.time()
+        for idx, a in enumerate(accs):
             aid = a.get("id") or ""
             label = a.get("label") or aid
             st = "🟢 OK" if a.get("ok") else ("🔴 ERR" if a.get("ok") is False else "🟡 BARU")
-            if _is_region_restricted_account(a):
+            is_reg = _is_region_restricted_account(a)
+            if is_reg:
                 st = "🚫 Region Terbatas"
-                region_restricted_count += 1
-            cd = " ⏳Cooldown" if a.get("video_cooldown_until") and a["video_cooldown_until"] > time.time() else ""
+                region_restricted_accs.append(a)
+            cd = _format_cooldown_tag(a, now_ts)
             px = " 🌐Proxy" if (a.get("proxy") or {}).get("server") else ""
-            lines.append(
-                f"• <b>{label}</b> (<code>{aid}</code>) — {st}{cd}{px} | 24h video: <code>{a.get('video_24h_count', 0)}</code>"
+            if idx < 35:
+                lines.append(
+                    f"• <b>{html.escape(str(label))}</b> (<code>{aid}</code>) — {st}{cd}{px} | 24h video: <code>{a.get('video_24h_count', 0)}</code>"
+                )
+            if is_reg or len(del_btns) < 30:
+                del_btns.append({"text": f"🗑 Hapus {str(label)[:14]}", "callback_data": f"del_acc:{aid}"})
+        if len(accs) > 35:
+            lines.append(f"<i>... dan {len(accs) - 35} akun lainnya.</i>")
+        other_restricted = []
+        if _is_admin_ctx(chat_id):
+            own_ids = {a.get("id") for a in region_restricted_accs}
+            other_restricted = [
+                a for a in _get_region_restricted_accounts(chat_id, include_all_for_admin=True)
+                if a.get("id") not in own_ids
+            ]
+        total_reg = len(region_restricted_accs) + len(other_restricted)
+        if total_reg:
+            reg_preview = "\n".join(
+                f"  - <b>{html.escape(str(a.get('label') or a.get('id')))}</b> (<code>{a.get('id')}</code>)"
+                + (f" [User: <code>{a.get('owner_id')}</code>]" if a.get("owner_id") else "")
+                for a in (region_restricted_accs + other_restricted)[:10]
             )
-            del_btns.append({"text": f"🗑 Hapus {label[:14]}", "callback_data": f"del_acc:{aid}"})
-        if region_restricted_count:
             lines.append(
-                f"\n⚠️ <b>{region_restricted_count} akun terkena pembatasan region video.</b> Disarankan untuk menghapusnya."
+                f"\n⚠️ <b>{total_reg} akun terkena pembatasan region video:</b>\n{reg_preview}\n"
+                "<i>Anda bisa menghapusnya atau pilih Abaikan Flag jika sudah ganti VPN.</i>"
             )
-            rows.append([{"text": f"🗑 Hapus {region_restricted_count} Akun Region Terbatas", "callback_data": "del_acc_region"}])
+            rows.append([
+                {"text": f"🗑 Hapus {total_reg} Akun Region", "callback_data": "del_acc_region"},
+                {"text": "🛡 Abaikan Flag Region", "callback_data": "clr_acc_region"},
+            ])
+        if _is_admin_ctx(chat_id):
+            rows.append([
+                {"text": "🩺 Cek Kesehatan Semua", "callback_data": "act:accounts_check_all"},
+                {"text": f"⏱ Auto-Cek: {'ON' if _health_check_enabled() else 'OFF'}", "callback_data": "act:health_auto_toggle"},
+            ])
         for i in range(0, len(del_btns), 2):
             rows.append(del_btns[i : i + 2])
         rows.append([{"text": "🗑 Hapus Semua Akun", "callback_data": "del_acc_all_confirm"}])
@@ -956,17 +1224,28 @@ def _format_proxy_label(proxy: dict | None) -> str:
 def handle_ovpn_menu(chat_id: int, msg_id: int | None = None, edit_msg_id: int | None = None):
     up, iface = vpn_ovpn.is_connected()
     profiles = vpn_ovpn.list_profiles()
+    st = vpn_ovpn.get_state()
+    auto_on = bool(st.get("auto_reconnect", True))
+    paused = bool(st.get("manual_disconnect", False))
+    last_prof = st.get("last_profile") or "(belum ada)"
     ip_info = _get_ip_info()
     status_line = f"🟢 Terhubung (<code>{iface}</code>)" if up else "⚪ Tidak aktif"
+    auto_line = "⏸ Dijeda (diputus manual)" if (auto_on and paused) else ("🟢 AKTIF" if auto_on else "🔴 NONAKTIF")
     text = (
         "🛡 <b>VPN OpenVPN (.ovpn)</b>\n\n"
         f"• Status: {status_line}\n"
+        f"• Auto-Reconnect: <b>{auto_line}</b>\n"
+        f"• Profil Terakhir: <code>{html.escape(last_prof)}</code>\n"
         f"• IP Publik: <code>{ip_info['public_ip']}</code>"
         + (f" ({ip_info['location']})" if ip_info["location"] else "")
         + f"\n• Profil tersimpan: <b>{len(profiles)}</b>\n\n"
-        "<i>Kirim file .ovpn langsung ke chat ini untuk menambah profil (isi caption <code>user password</code> jika butuh login).</i>"
+        "<i>Jika Auto-Reconnect aktif, VPN otomatis menyala lagi saat terputus atau sesudah laptop restart. Kirim file .ovpn untuk menambah profil.</i>"
     )
     rows = []
+    rows.append([{
+        "text": f"🔄 Auto-Reconnect: {'ON ✅' if auto_on else 'OFF ❌'}",
+        "callback_data": "act:ovpn_auto_toggle",
+    }])
     for p in profiles[:10]:
         rows.append([{"text": f"⚡ Hubungkan {p}", "callback_data": f"ovpn_conn:{p}"}])
     ctrl = [
@@ -1189,25 +1468,99 @@ def _handle_proxy_test(chat_id: int, edit_msg_id: int | None):
         edit_text(chat_id, edit_msg_id, f"❌ Gagal tes proxy: {exc}", reply_markup=_back_menu_markup())
 
 
+def _remember_email(chat_id: int, addr: str) -> int:
+    addr = (addr or "").strip()
+    if not addr:
+        return 0
+    with _STATE_LOCK:
+        sess = _session_state(chat_id)
+        rec = [e for e in (sess.get("recent_emails") or []) if e.lower() != addr.lower()]
+        rec.insert(0, addr)
+        sess["recent_emails"] = rec[:5]
+        _save_session_state(chat_id)
+    return 0
+
+
+def _get_recent_email(chat_id: int, idx: int) -> str | None:
+    with _STATE_LOCK:
+        rec = _session_state(chat_id).get("recent_emails") or []
+        if 0 <= idx < len(rec):
+            return rec[idx]
+    return None
+
+
+def _handle_mail_inbox(chat_id: int, addr: str, msg_id: int | None = None, edit_msg_id: int | None = None, idx: int = 0):
+    addr = (addr or "").strip()
+    if not addr:
+        send_text(chat_id, "❌ Alamat email tidak ditemukan. Buat email baru di /newmail.", reply_to=msg_id)
+        return
+    try:
+        from auto_login import extract_otp
+        client = TempMailClient()
+        msgs = client.get_inbox(addr, limit=5) if hasattr(client, "get_inbox") else client.get_messages(addr)
+        lines = [f"📥 <b>Inbox: <code>{html.escape(addr)}</code></b>\n"]
+        if not msgs:
+            lines.append("<i>Belum ada email masuk saat ini.</i>")
+        else:
+            for m in msgs[:5]:
+                subj = str(m.get("subject") or "(Tanpa Subjek)")
+                body = str(m.get("body") or m.get("text") or "")
+                frm = str(m.get("from") or m.get("sender") or "-")
+                otp = extract_otp(subj, body)
+                otp_line = f"\n  🔑 OTP: <code>{otp}</code>" if otp else ""
+                snippet = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", body)).strip()[:140]
+                lines.append(
+                    f"• <b>{html.escape(subj[:70])}</b>\n"
+                    f"  Dari: <code>{html.escape(frm[:45])}</code>{otp_line}\n"
+                    f"  <i>{html.escape(snippet)}</i>"
+                )
+        markup = {
+            "inline_keyboard": [
+                [
+                    {"text": "🔄 Refresh Inbox", "callback_data": f"mail_inbox_i:{idx}"},
+                    {"text": "⚡ Login Pakai Email Ini", "callback_data": f"login_i:{idx}"},
+                ],
+                [
+                    {"text": "🎲 Buat Email Baru", "callback_data": "act:newmail"},
+                    {"text": "🏠 Menu Utama", "callback_data": "act:menu"},
+                ],
+            ]
+        }
+        txt = "\n".join(lines)
+        if edit_msg_id:
+            edit_text(chat_id, edit_msg_id, txt, reply_markup=markup, parse_mode="HTML")
+        else:
+            send_text(chat_id, txt, reply_to=msg_id, reply_markup=markup, parse_mode="HTML")
+    except Exception as exc:
+        err = f"❌ Gagal memuat inbox <code>{html.escape(addr)}</code>: {exc}"
+        if edit_msg_id:
+            edit_text(chat_id, edit_msg_id, err, reply_markup=_back_menu_markup(), parse_mode="HTML")
+        else:
+            send_text(chat_id, err, reply_to=msg_id, reply_markup=_back_menu_markup(), parse_mode="HTML")
+
+
 def handle_newmail(chat_id: int, msg_id: int | None = None, arg: str = "", edit_msg_id: int | None = None):
     try:
         client = TempMailClient()
         inbox = client.create_inbox(local_part=arg.strip())
         addr = inbox.get("address") or ""
+        idx = _remember_email(chat_id, addr)
         text = (
             "📧 <b>Email Sementara Siap!</b>\n\n"
             f"Alamat: <code>{addr}</code>\n"
             "Inbox: <code>mail.xzm.web.id</code>\n\n"
-            "Klik tombol di bawah untuk langsung login ke <b>muse.ai</b> dengan OTP otomatis:"
+            "Klik tombol di bawah untuk langsung login ke <b>muse.ai</b> atau memeriksa inbox OTP:"
         )
-        rows = [[{"text": f"⚡ Login Pakai {addr}", "callback_data": f"login:{addr}"}]]
-        if addr and _is_admin_ctx(chat_id):
-            rows.append([{"text": "📥 Cek Inbox", "callback_data": f"inbox:{addr}"}])
-        rows.append([
-            {"text": "🎲 Buat Email Lain", "callback_data": "act:newmail"},
-            {"text": "🏠 Menu Utama", "callback_data": "act:menu"},
-        ])
-        markup = {"inline_keyboard": rows}
+        markup = {
+            "inline_keyboard": [
+                [{"text": f"⚡ Login Pakai {addr[:26]}", "callback_data": f"login_i:{idx}"}],
+                [
+                    {"text": "📥 Cek Inbox OTP", "callback_data": f"mail_inbox_i:{idx}"},
+                    {"text": "🎲 Buat Email Lain", "callback_data": "act:newmail"},
+                ],
+                [{"text": "🏠 Menu Utama", "callback_data": "act:menu"}],
+            ]
+        }
         if edit_msg_id:
             edit_text(chat_id, edit_msg_id, text, reply_markup=markup, parse_mode="HTML")
         else:
@@ -1218,83 +1571,6 @@ def handle_newmail(chat_id: int, msg_id: int | None = None, arg: str = "", edit_
             edit_text(chat_id, edit_msg_id, err, reply_markup=_back_menu_markup())
         else:
             send_text(chat_id, err, reply_to=msg_id, reply_markup=_back_menu_markup())
-
-
-def _inbox_markup(addr: str) -> dict:
-    return {
-        "inline_keyboard": [
-            [
-                {"text": "🔄 Refresh Inbox", "callback_data": f"inbox:{addr}"},
-                {"text": "⚡ Login Pakai Email Ini", "callback_data": f"login:{addr}"},
-            ],
-            [
-                {"text": "📧 Buat Email Lain", "callback_data": "act:newmail"},
-                {"text": "🏠 Menu Utama", "callback_data": "act:menu"},
-            ],
-        ]
-    }
-
-
-def handle_inbox_prompt(chat_id: int, edit_msg_id: int | None = None):
-    if not _is_admin_ctx(chat_id):
-        send_text(chat_id, "⛔ Fitur inbox hanya untuk admin bot.")
-        return
-    PENDING_ACTION[chat_id] = "inbox"
-    text = (
-        "📥 <b>Cek Inbox Email</b>\n\n"
-        "Kirim alamat email <code>@xzm.web.id</code> yang mau dicek inboxnya, "
-        "mis. <code>akun1@xzm.web.id</code>:"
-    )
-    if edit_msg_id:
-        edit_text(chat_id, edit_msg_id, text, reply_markup=_cancel_markup(), parse_mode="HTML")
-    else:
-        send_text(chat_id, text, reply_markup=_cancel_markup(), parse_mode="HTML")
-
-
-def handle_inbox(chat_id: int, address: str, msg_id: int | None = None,
-                 edit_msg_id: int | None = None):
-    """Tampilkan inbox mail.xzm.web.id (admin bot saja, domain xzm.web.id)."""
-    if not _is_admin_ctx(chat_id):
-        send_text(chat_id, "⛔ Fitur inbox hanya untuk admin bot.", reply_to=msg_id)
-        return
-    try:
-        addr = validate_inbox_address(address)
-    except ValueError as exc:
-        send_text(chat_id, f"❌ {_esc(exc)}", reply_to=msg_id, parse_mode="HTML")
-        return
-    try:
-        messages = TempMailClient().get_inbox(addr, limit=5)
-    except Exception as exc:
-        err = f"❌ Gagal mengambil inbox <code>{_esc(addr)}</code> dari mail.xzm.web.id: {_esc(exc)}"
-        if edit_msg_id:
-            edit_text(chat_id, edit_msg_id, err, reply_markup=_inbox_markup(addr), parse_mode="HTML")
-        else:
-            send_text(chat_id, err, reply_to=msg_id, reply_markup=_inbox_markup(addr), parse_mode="HTML")
-        return
-    lines = [f"📥 <b>Inbox</b> <code>{_esc(addr)}</code>", ""]
-    if not messages:
-        lines.append("Belum ada email masuk. Tekan 🔄 Refresh Inbox untuk cek lagi.")
-    for i, m in enumerate(messages, 1):
-        lines.append(f"<b>{i}. {_esc(m.get('subject') or '(tanpa subjek)')}</b>")
-        if m.get("from"):
-            lines.append(f"Dari: {_esc(m['from'])}")
-        if m.get("received_at"):
-            lines.append(f"Waktu: {_esc(m['received_at'])}")
-        code = extract_otp(m.get("subject") or "", m.get("body") or "")
-        if code:
-            lines.append(f"🔑 <b>Kode: <code>{_esc(code)}</code></b>")
-        body = (m.get("body") or "").strip()
-        if body:
-            snippet = body[:500] + ("…" if len(body) > 500 else "")
-            lines.append(_esc(snippet))
-        lines.append("")
-    text = "\n".join(lines).strip()
-    if len(text) > 4000:
-        text = text[:3990] + "…"
-    if edit_msg_id:
-        edit_text(chat_id, edit_msg_id, text, reply_markup=_inbox_markup(addr), parse_mode="HTML")
-    else:
-        send_text(chat_id, text, reply_to=msg_id, reply_markup=_inbox_markup(addr), parse_mode="HTML")
 
 
 EMAIL_RE = re.compile(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}")
@@ -1431,111 +1707,43 @@ def handle_login(chat_id: int, msg_id: int | None, arg: str):
 
 def _translate_muse_error(err: str) -> str:
     s = str(err or "").strip()
-    if re.search(r"没有可用账号|没有可用的生成账号|no\s+available\s+account", s, re.I):
+    if re.search(r"没有可用账号|没有可用的生成账号", s):
         return "Belum ada akun muse.ai di sesi Anda. Silakan buka menu 🔐 Login Akun (OTP) untuk login terlebih dahulu."
-    if re.search(r"等待空闲账号超时|all\s+accounts.*busy", s, re.I):
-        return "Semua akun pada sesi Anda sedang sibuk dipakai tugas lain. Tunggu sebentar lalu coba lagi."
     if re.search(
         r"国家/地区暂不支持|不支持视频生成|country.*not\s+(?:available|supported)|"
         r"region.*not\s+(?:available|supported)|(?:negara|wilayah).*(?:tidak|belum)\s*(?:didukung|tersedia)|"
-        r"(?:tidak|belum)\s*(?:didukung|tersedia).*(?:negara|wilayah)",
+        r"(?:menolak|dibatasi|tidak|belum)[^\n]{0,120}(?:negara|wilayah)|"
+        r"(?:generasi video|fitur video|kanal video)[^\n]{0,80}(?:tidak|belum)\s*tersedia|"
+        r"gambar slide/diam|kena batasan region",
         s,
         re.I,
     ):
         return (
-            "Wilayah/negara IP server saat ini belum didukung oleh fitur video muse.ai.\n"
-            "Solusi: ganti ke VPN US yang aktif atau pasang proxy negara yang didukung."
+            "Wilayah/negara atau akun saat ini dibatasi/tidak didukung untuk fitur video muse.ai.\n"
+            "Solusi: ganti ke VPN US yang aktif, pasang proxy negara yang didukung, atau hapus akun yang terkena blokir region."
         )
-    if re.search(r"等待生成超时|未出现新的生成结果|timed\s*out|timeout", s, re.I):
+    if re.search(r"等待生成超时|未出现新的生成结果|timeout", s, re.I):
         return f"Waktu tunggu pembuatan video habis (timeout) sebelum video selesai dirender. Coba ulangi lagi.\nDetail: {s}"
-    if re.search(r"额度已耗尽|额度不足|quota|limit reached|out of credits", s, re.I):
+    if re.search(
+        r"(?:batas|limit|kuota)[^\n]{0,40}(?:7\s*hari|mingguan|seminggu)|"
+        r"(?:7[-\s]*day|weekly)\s*(?:video\s*)?(?:quota|limit|allowance)|7\s*天[^\n]{0,30}(?:额度|限额)",
+        s,
+        re.I,
+    ):
+        return f"Batas video 7 hari (mingguan) pada akun habis; akun otomatis diparkir sementara.\nDetail: {s}"
+    if re.search(r"额度已耗尽|quota|limit reached", s, re.I):
         return f"Kuota video/media akun habis sementara.\nDetail: {s}"
-    if re.search(r"暂时不可用|过载|503|busy|unavailable", s, re.I):
+    if re.search(r"暂时不可用|过载|503|busy", s, re.I):
         return "Server media muse.ai sedang sibuk/overload. Coba lagi beberapa saat."
-    if s.startswith("模型未生成媒体，仅返回文本:") or s.lower().startswith("model did not generate media, returned text only:"):
+    if s.startswith("模型未生成媒体，仅返回文本:"):
         detail = s.split(":", 1)[1].strip()
         return f"Model tidak menghasilkan media, hanya membalas teks:\n{detail}"
     return s
 
 
-VIDEO_VISUAL_STYLES: list[tuple[str, str, str, str]] = [
-    ("", "Auto (Bebas)", "", ""),
-    (
-        "2d",
-        "2D Animasi",
-        "2D flat hand-drawn cel animation, strictly flat 2D cartoon illustration",
-        "STRICT VISUAL STYLE: Pure 2D flat hand-drawn cel animation with clean 2D line art and flat 2D shading. "
-        "Gaya wajib animasi 2D datar murni (seperti kartun/film animasi 2D klasik). "
-        "DO NOT render as 3D, NO 3D CGI, NO Pixar/Unreal 3D modeling, NO volumetric 3D depth.",
-    ),
-    (
-        "anime",
-        "Anime 2D",
-        "Japanese 2D anime cel animation, hand-drawn 2D linework",
-        "STRICT VISUAL STYLE: Classic Japanese 2D anime cel animation (hand-drawn 2D characters and painted 2D backgrounds). "
-        "Gaya wajib Anime Jepang 2D datar. Strictly 2D, DO NOT use 3D CGI or 3D modeling.",
-    ),
-    (
-        "3d",
-        "3D CGI",
-        "3D CGI animation, Pixar/Unreal Engine style 3D render",
-        "STRICT VISUAL STYLE: High-end 3D CGI animation with sculpted 3D characters, volumetric lighting, and rich 3D depth.",
-    ),
-    (
-        "real",
-        "Realistis",
-        "photorealistic live-action cinema footage, real camera",
-        "STRICT VISUAL STYLE: Photorealistic live-action video shot on a real cinema camera, natural textures and realistic lighting. "
-        "NOT animation, NOT 3D CGI, NOT cartoon.",
-    ),
-    (
-        "clay",
-        "Stop-Motion",
-        "tactile claymation stop-motion puppet animation",
-        "STRICT VISUAL STYLE: Handcrafted claymation / stop-motion puppet animation with miniature physical sets and subtle clay texture.",
-    ),
-    (
-        "pixel",
-        "Pixel 2D",
-        "retro 2D pixel art sprite animation, flat 16-bit 2D",
-        "STRICT VISUAL STYLE: Crisp retro 16-bit 2D pixel art animation on a flat 2D plane. "
-        "DO NOT use 3D CGI or smooth 3D rendering.",
-    ),
-    (
-        "comic",
-        "Komik 2D",
-        "2D comic book graphic novel ink illustration animation",
-        "STRICT VISUAL STYLE: Animated 2D comic book / graphic novel illustration with bold ink outlines and flat 2D/watercolor shading. "
-        "Strictly 2D, NOT 3D CGI.",
-    ),
-]
-_VIDEO_STYLE_MAP: dict[str, tuple[str, str, str]] = {
-    k: (label, prefix, directive) for k, label, prefix, directive in VIDEO_VISUAL_STYLES
-}
-
-
-def _resolve_video_visual_style(style_key: str, prompt: str) -> tuple[str, str, str]:
-    """Kembalikan (label, prompt_dengan_gaya, extra_directive). Deteksi otomatis jika user mengetik 2D/anime/dll."""
-    key = (style_key or "").strip().lower()
-    if not key:
-        low = (prompt or "").lower()
-        if re.search(r"\b2d\b|animasi\s*2d|kartun\s*2d|flat\s*2d|hand[\s-]*drawn", low):
-            key = "2d"
-        elif re.search(r"\banime\b|manga", low):
-            key = "anime"
-        elif re.search(r"\bpixel(?:\s*art)?\b", low):
-            key = "pixel"
-        elif re.search(r"\bclay(?:mation)?\b|stop[\s-]*motion", low):
-            key = "clay"
-        elif re.search(r"\bkomik\b|\bcomic\b|sketsa", low):
-            key = "comic"
-
-    label, prefix, directive = _VIDEO_STYLE_MAP.get(key, ("Auto (Bebas)", "", ""))
-    if prefix:
-        styled_prompt = f"[{prefix}] {prompt}"
-    else:
-        styled_prompt = prompt
-    return label, styled_prompt, directive
+VIDEO_VISUAL_STYLES = storyboard.VIDEO_VISUAL_STYLES
+_VIDEO_STYLE_MAP = storyboard._VIDEO_STYLE_MAP
+_resolve_video_visual_style = storyboard.resolve_visual_style
 
 
 def _video_opts_for(chat_id: int) -> dict:
@@ -1551,6 +1759,7 @@ def _video_panel_content(chat_id: int) -> tuple[str, dict]:
     mode = opts["video_mode"]
     vstyle = opts.get("visual_style", "")
     style_lbl = _VIDEO_STYLE_MAP.get(vstyle, ("Auto (Bebas)", "", ""))[0]
+    refs = _get_ref_photos(chat_id)
     d_row = [
         {"text": f"{'✅ ' if dur == d else ''}{d}d", "callback_data": f"vopt:dur:{d}"}
         for d in (4, 6, 10, 15, 20, 30)
@@ -1575,13 +1784,16 @@ def _video_panel_content(chat_id: int) -> tuple[str, dict]:
         {"text": f"{'✅ ' if mode == m else ''}{lbl}", "callback_data": f"vopt:mode:{m}"}
         for m, lbl in (("", "Normal"), ("edit", "Edit"), ("extend", "Extend"))
     ]
+    ref_row = [{"text": f"🖼 Multi-Foto Ref ({len(refs)}/{MAX_REF_PHOTOS})", "callback_data": "act:refbuf:video"}]
+    if refs:
+        ref_row.append({"text": "🗑 Reset Foto", "callback_data": "act:refbuf_clr:video"})
     text = (
         "🎬 <b>Buat Video (Muse Video 2)</b>\n\n"
         f"• Durasi: <b>{dur} detik</b>\n"
         f"• Rasio: <b>{ar}</b>\n"
         f"• Jenis Visual: <b>{style_lbl}</b>\n"
-        f"• Mode: <b>{mode or 'Normal'}</b>\n\n"
-        "Pilih durasi, rasio & jenis visual di bawah lalu kirim <b>prompt / foto+caption</b>, atau klik <b>📖 Ambil dari Storyboard</b>:"
+        f"• Mode: <b>{mode or 'Normal'}</b> | Foto Ref: <b>{len(refs)}/{MAX_REF_PHOTOS}</b>\n\n"
+        "Pilih durasi, rasio & jenis visual di bawah lalu kirim <b>prompt / 1–5 foto+caption</b>, atau klik <b>📖 Ambil dari Storyboard</b>:"
     )
     sb_row = [{"text": "📖 Ambil / Lanjut dari Storyboard", "callback_data": "act:video_from_sb"}]
     sbs = storyboard.list_storyboards(owner_id=_sid(chat_id), include_unowned=_is_admin_ctx(chat_id))
@@ -1593,8 +1805,28 @@ def _video_panel_content(chat_id: int) -> tuple[str, dict]:
                 "text": f"⚡ Lanjut Ep {next_ep['num']} ({latest.get('title', 'Serial')[:12]})",
                 "callback_data": f"sb_render:{latest['id']}:{next_ep['num']}",
             })
-    markup = {"inline_keyboard": [d_row, r_row1, r_row2, s_row1, s_row2, m_row, sb_row, [{"text": "❌ Batal", "callback_data": "act:cancel"}]]}
+    markup = {"inline_keyboard": [d_row, r_row1, r_row2, s_row1, s_row2, m_row, ref_row, sb_row, [{"text": "❌ Batal", "callback_data": "act:cancel"}]]}
     return text, markup
+
+
+def _get_ref_photos(chat_id: int) -> list[str]:
+    with _STATE_LOCK:
+        return list(REF_PHOTO_BUFFERS.get(chat_id) or [])
+
+
+def _add_ref_photo(chat_id: int, image_data_url: str) -> int:
+    with _STATE_LOCK:
+        buf = list(REF_PHOTO_BUFFERS.get(chat_id) or [])
+        if image_data_url and image_data_url not in buf:
+            buf.append(image_data_url)
+        buf = buf[-MAX_REF_PHOTOS:]
+        REF_PHOTO_BUFFERS[chat_id] = buf
+        return len(buf)
+
+
+def _pop_ref_photos(chat_id: int) -> list[str]:
+    with _STATE_LOCK:
+        return list(REF_PHOTO_BUFFERS.pop(chat_id, []) or [])
 
 
 def _image_opts_for(chat_id: int) -> dict:
@@ -1603,40 +1835,65 @@ def _image_opts_for(chat_id: int) -> dict:
 
 def _image_panel_content(chat_id: int) -> tuple[str, dict]:
     ar = _image_opts_for(chat_id)["aspect_ratio"]
+    refs = _get_ref_photos(chat_id)
     r_row = [
         {"text": f"{'✅ ' if ar == r else ''}{r}", "callback_data": f"iopt:ar:{r}"}
         for r in ("1:1", "16:9", "9:16", "4:3", "3:4")
     ]
+    ref_row = [{"text": f"🖼 Multi-Foto Ref ({len(refs)}/{MAX_REF_PHOTOS})", "callback_data": "act:refbuf:img"}]
+    if refs:
+        ref_row.append({"text": "🗑 Reset Foto", "callback_data": "act:refbuf_clr:img"})
     text = (
         "🎨 <b>Buat Gambar (Muse Image 2)</b>\n\n"
-        f"• Rasio: <b>{ar}</b>\n\n"
-        "Pilih rasio di bawah, lalu kirimkan <b>prompt gambar</b> yang ingin dibuat:"
+        f"• Rasio: <b>{ar}</b>\n"
+        f"• Foto Referensi: <b>{len(refs)}/{MAX_REF_PHOTOS} foto</b>\n\n"
+        "Pilih rasio di bawah, lalu kirimkan <b>prompt teks</b> atau <b>1–5 foto + caption</b>:"
     )
-    markup = {"inline_keyboard": [r_row, [{"text": "❌ Batal", "callback_data": "act:cancel"}]]}
+    markup = {"inline_keyboard": [r_row, ref_row, [{"text": "❌ Batal", "callback_data": "act:cancel"}]]}
     return text, markup
 
 
-def handle_image(chat_id: int, msg_id: int | None, prompt: str, image_data_url: str | None = None):
+def handle_image(
+    chat_id: int,
+    msg_id: int | None,
+    prompt: str,
+    image_data_url: str | None = None,
+    image_data_urls: list[str] | None = None,
+):
     prompt = prompt.strip()
-    if not prompt and not image_data_url:
+    imgs = [u for u in (image_data_urls or []) if u]
+    if image_data_url and image_data_url not in imgs:
+        imgs.insert(0, image_data_url)
+    if not prompt and not imgs:
         PENDING_ACTION[chat_id] = "img"
         txt, markup = _image_panel_content(chat_id)
         send_text(chat_id, txt, reply_to=msg_id, reply_markup=markup, parse_mode="HTML")
         return
-    if not prompt and image_data_url:
+    if not imgs:
+        imgs = _pop_ref_photos(chat_id)
+    else:
+        for extra in _pop_ref_photos(chat_id):
+            if extra not in imgs:
+                imgs.append(extra)
+    imgs = imgs[:MAX_REF_PHOTOS]
+    if not prompt and imgs:
         prompt = "Edit atau kembangkan gambar referensi ini"
     ar = _image_opts_for(chat_id)["aspect_ratio"]
-    status_msg_id = send_text(chat_id, f"🎨 Sedang membuat gambar ({ar})...", reply_to=msg_id)
+    ref_note = f", {len(imgs)} foto ref" if imgs else ""
+    status_msg_id = send_text(chat_id, f"🎨 Sedang membuat gambar ({ar}{ref_note})...", reply_to=msg_id)
     send_chat_action(chat_id, "upload_photo")
     try:
-        if image_data_url:
-            raw_b64 = image_data_url.split(",", 1)[1] if "," in image_data_url else image_data_url
-            img_in = base64.b64decode(raw_b64)
+        if imgs:
+            file_parts = []
+            for idx_i, u in enumerate(imgs, 1):
+                raw_b64 = u.split(",", 1)[1] if "," in u else u
+                img_in = base64.b64decode(raw_b64)
+                file_parts.append(("image", (f"ref_{idx_i}.jpg", io.BytesIO(img_in), "image/jpeg")))
             r = requests.post(
                 f"{API_BASE}/v1/images/edits",
                 headers={"Authorization": f"Bearer {CFG.api_key}"} if CFG.api_key else {},
                 data={"model": "muse-image-2.0", "prompt": prompt, "aspect_ratio": ar, "response_format": "b64_json"},
-                files={"image": ("ref.jpg", io.BytesIO(img_in), "image/jpeg")},
+                files=file_parts,
                 timeout=CFG.image_timeout + 30,
             )
         else:
@@ -1898,6 +2155,7 @@ def _run_video_task_and_wait(
     """Kirim POST /v1/videos dan polling hingga selesai; kembalikan (ok, detail)."""
     if job and job["cancel_event"].is_set():
         return False, {"cancelled": True, "error": "Proses dihentikan oleh pengguna."}
+    before_restricted = {a.get("id") for a in _get_region_restricted_accounts(chat_id)}
     r = requests.post(
         f"{API_BASE}/v1/videos",
         headers=_auth_headers(chat_id),
@@ -1938,6 +2196,18 @@ def _run_video_task_and_wait(
                 timeout=180,
             )
             vid.raise_for_status()
+            new_restricted = [
+                a for a in _get_region_restricted_accounts(chat_id)
+                if a.get("id") not in before_restricted
+            ]
+            if new_restricted:
+                extra, markup = _build_region_restricted_alert(new_restricted)
+                send_text(
+                    chat_id,
+                    f"⚠️ <b>Info Failover Otomatis:</b> Video berhasil dilanjutkan memakai akun lain, namun ditemukan pembatasan region:{extra}",
+                    reply_markup=markup,
+                    parse_mode="HTML",
+                )
             return True, {"task": st, "bytes": vid.content}
         if status == "cancelled":
             return False, {"cancelled": True, "task": st, "error": st.get("error") or "Proses dihentikan oleh pengguna."}
@@ -1951,41 +2221,17 @@ def _format_video_failure(chat_id: int, status_msg_id: int | None, raw_err: str,
     markup = extra_markup or _back_menu_markup()
     if re.search(
         r"国家/地区暂不支持|不支持视频生成|country.*not\s+(?:available|supported)|"
-        r"region.*not\s+(?:available|supported)|(?:tidak|belum)\s*(?:didukung|tersedia).*(?:negara|wilayah)|"
-        r"(?:negara|wilayah).*(?:tidak|belum)\s*(?:didukung|tersedia)",
+        r"region.*not\s+(?:available|supported)|(?:menolak|dibatasi|tidak|belum)[^\n]{0,120}(?:negara|wilayah)|"
+        r"(?:negara|wilayah)[^\n]{0,100}(?:tidak|belum)\s*(?:didukung|tersedia)",
         str(raw_err),
         re.I,
     ):
-        restricted_accs = []
-        try:
-            ar = requests.get(f"{API_BASE}/admin/accounts", headers=_auth_headers(), timeout=10)
-            if ar.ok:
-                restricted_accs = [a for a in (ar.json().get("accounts") or []) if _is_region_restricted_account(a)]
-        except Exception:
-            pass
-        acc_lines = "\n".join(
-            f"• <b>{a.get('label') or a.get('id')}</b> (<code>{a.get('id')}</code>)"
-            for a in restricted_accs
-        )
-        extra = (
-            f"\n\n🚫 <b>Akun terkena pembatasan region:</b>\n{acc_lines}\n"
-            "💡 <i>Saran: hapus akun yang terkena pembatasan region atau ganti server VPN.</i>"
-            if restricted_accs
-            else "\n\n💡 <i>Saran: hapus akun yang terkena pembatasan region di menu Akun atau ganti server VPN.</i>"
-        )
-        rows = []
-        for a in restricted_accs[:4]:
-            aid = a.get("id") or ""
-            lbl = a.get("label") or aid
-            rows.append([{"text": f"🗑 Hapus Akun {lbl[:18]}", "callback_data": f"del_acc:{aid}"}])
-        if len(restricted_accs) > 1:
-            rows.append([{"text": "🗑 Hapus Semua Akun Region Terbatas", "callback_data": "del_acc_region"}])
-        rows.append([{"text": "👥 Daftar Akun", "callback_data": "act:accounts"}, {"text": "🏠 Menu Utama", "callback_data": "act:menu"}])
-        markup = {"inline_keyboard": rows}
+        restricted_accs = _get_region_restricted_accounts(chat_id)
+        extra, markup = _build_region_restricted_alert(restricted_accs)
         edit_text(
             chat_id,
             status_msg_id,
-            f"❌ <b>Pembuatan video gagal:</b>\n{err_msg}{extra}",
+            f"❌ <b>Pembuatan video gagal:</b>\n{html.escape(err_msg)}{extra}",
             reply_markup=markup,
             parse_mode="HTML",
         )
@@ -1993,14 +2239,30 @@ def _format_video_failure(chat_id: int, status_msg_id: int | None, raw_err: str,
     edit_text(chat_id, status_msg_id, f"❌ Pembuatan video gagal:\n{err_msg}", reply_markup=markup)
 
 
-def handle_video(chat_id: int, msg_id: int | None, prompt: str, image_data_url: str | None = None):
+def handle_video(
+    chat_id: int,
+    msg_id: int | None,
+    prompt: str,
+    image_data_url: str | None = None,
+    image_data_urls: list[str] | None = None,
+):
     prompt = prompt.strip()
-    if not prompt and not image_data_url:
+    imgs = [u for u in (image_data_urls or []) if u]
+    if image_data_url and image_data_url not in imgs:
+        imgs.insert(0, image_data_url)
+    if not prompt and not imgs:
         PENDING_ACTION[chat_id] = "video"
         txt, markup = _video_panel_content(chat_id)
         send_text(chat_id, txt, reply_to=msg_id, reply_markup=markup, parse_mode="HTML")
         return
-    if not prompt and image_data_url:
+    if not imgs:
+        imgs = _pop_ref_photos(chat_id)
+    else:
+        for extra in _pop_ref_photos(chat_id):
+            if extra not in imgs:
+                imgs.append(extra)
+    imgs = imgs[:MAX_REF_PHOTOS]
+    if not prompt and imgs:
         prompt = "Animasikan gambar ini secara natural"
     opts = _video_opts_for(chat_id)
     dur = opts["duration"]
@@ -2010,9 +2272,10 @@ def handle_video(chat_id: int, msg_id: int | None, prompt: str, image_data_url: 
     style_lbl, styled_prompt, style_extra = _resolve_video_visual_style(vstyle, prompt)
     job = _new_job(chat_id, "video", f"Video: {prompt[:26]}")
     style_info = f", {style_lbl}" if style_extra else ""
+    ref_info = f", {len(imgs)} foto ref" if imgs else ""
     status_msg_id = send_text(
         chat_id,
-        f"🎬 Membuat antrean video ({dur}d, {ar}{style_info})...",
+        f"🎬 Membuat antrean video ({dur}d, {ar}{style_info}{ref_info})...",
         reply_to=msg_id,
         reply_markup=_stop_job_markup(job),
     )
@@ -2027,8 +2290,10 @@ def handle_video(chat_id: int, msg_id: int | None, prompt: str, image_data_url: 
             payload["extra"] = style_extra
         if mode:
             payload["video_mode"] = mode
-        if image_data_url:
-            payload["image"] = image_data_url
+        if len(imgs) == 1:
+            payload["image"] = imgs[0]
+        elif len(imgs) > 1:
+            payload["images"] = imgs
         ok, res = _run_video_task_and_wait(payload, chat_id, status_msg_id, label="Video", job=job)
         if ok:
             st = res["task"]
@@ -2063,24 +2328,43 @@ _TRANS_LABELS = {
 
 
 def _sb_opts_for(chat_id: int) -> dict:
-    return _session_state(chat_id)["sb_opts"]
+    o = _session_state(chat_id)["sb_opts"]
+    o.setdefault("visual_style", "")
+    return o
 
 
-_SB_VIDEO_STYLES = ["", "Film sinematik realistis", "Live action drama TV",
-                    "Animasi 3D", "Anime Jepang", "Kartun 2D",
-                    "Stop motion / claymation", "Motion comic / komik bergerak",
-                    "Dokumenter", "Vlog POV", "Found footage horor",
-                    "Iklan produk", "Video musik", "Berita / reportase",
-                    "Miniatur / diorama",
-                    "Wayang / animasi tradisional Indonesia",
-                    "Retro / vintage film lama"]
-_SB_GENRES = ["", "Komedi", "Drama", "Horor", "Aksi", "Romantis", "Fantasi",
-              "Sci-fi", "Misteri / thriller", "Sejarah / legenda",
-              "Edukasi anak", "Religi / motivasi", "Keluarga"]
+def _sb_style_rows(prefix: str, active_key: str) -> list[list[dict]]:
+    r1 = [
+        {"text": f"{'✅ ' if active_key == k else ''}{lbl}", "callback_data": f"{prefix}:vstyle:{k}"}
+        for k, lbl, _, _ in VIDEO_VISUAL_STYLES[:4]
+    ]
+    r2 = [
+        {"text": f"{'✅ ' if active_key == k else ''}{lbl}", "callback_data": f"{prefix}:vstyle:{k}"}
+        for k, lbl, _, _ in VIDEO_VISUAL_STYLES[4:]
+    ]
+    return [r1, r2]
+
+
+_SB_VIDEO_STYLES = [
+    "", "Film sinematik realistis", "Live action drama TV",
+    "Animasi 3D", "Anime Jepang", "Kartun 2D",
+    "Stop motion / claymation", "Motion comic / komik bergerak",
+    "Dokumenter", "Vlog POV", "Found footage horor",
+    "Iklan produk", "Video musik", "Berita / reportase",
+    "Miniatur / diorama", "Wayang / animasi tradisional Indonesia",
+    "Retro / vintage film lama",
+]
+_SB_GENRES = [
+    "", "Komedi", "Drama", "Horor", "Aksi", "Romantis", "Fantasi",
+    "Sci-fi", "Misteri / thriller", "Sejarah / legenda",
+    "Edukasi anak", "Religi / motivasi", "Keluarga",
+]
 
 
 def _sb_ai_panel_content(chat_id: int) -> tuple[str, dict]:
     o = _sb_opts_for(chat_id)
+    vstyle = o.get("visual_style", "")
+    style_lbl = _VIDEO_STYLE_MAP.get(vstyle, ("Auto (Bebas)", "", ""))[0]
     n_row = [{"text": f"{'✅ ' if o['num_episodes'] == n else ''}{n} Ep", "callback_data": f"sbopt:num:{n}"} for n in (3, 4, 5, 6)]
     d_row = [{"text": f"{'✅ ' if o['duration'] == d else ''}{d}d", "callback_data": f"sbopt:dur:{d}"} for d in (6, 10, 15, 20, 30)]
     r_row = [{"text": f"{'✅ ' if o['aspect_ratio'] == r else ''}{r}", "callback_data": f"sbopt:ar:{r}"} for r in ("9:16", "16:9", "1:1")]
@@ -2089,14 +2373,42 @@ def _sb_ai_panel_content(chat_id: int) -> tuple[str, dict]:
         f"• Jumlah Episode: <b>{o['num_episodes']} Episode</b>\n"
         f"• Durasi per Episode: <b>{o['duration']} detik</b>\n"
         f"• Rasio Video: <b>{o['aspect_ratio']}</b>\n"
-        f"• Gaya / Jenis Video: <b>{o.get('video_style') or 'Bebas — AI menentukan'}</b>\n"
-        f"• Genre Cerita: <b>{o.get('genre') or 'Bebas — AI menentukan'}</b>\n\n"
-        "Pilih pengaturan di bawah, lalu kirimkan <b>ide / premis cerita</b> Anda (boleh sertakan <b>foto karakter</b> di pesan yang sama):"
+        f"• Gaya Visual: <b>{style_lbl}</b>\n"
+        f"• Jenis Video: <b>{html.escape(o.get('video_style') or 'Bebas — AI menentukan')}</b>\n"
+        f"• Genre Cerita: <b>{html.escape(o.get('genre') or 'Bebas — AI menentukan')}</b>\n\n"
+        "Pilih pengaturan di bawah, lalu kirimkan <b>ide / premis cerita</b> atau <b>file <code>.txt</code> bebas</b> (boleh sertakan <b>foto karakter</b> di pesan yang sama):"
     )
-    markup = {"inline_keyboard": [n_row, d_row, r_row,
-              [{"text": "🎨 Ganti Gaya Video", "callback_data": "sbopt:style:next"},
-               {"text": "🎭 Ganti Genre", "callback_data": "sbopt:genre:next"}],
-              [{"text": "❌ Batal", "callback_data": "act:sb_menu"}]]}
+    markup = {
+        "inline_keyboard": [
+            n_row,
+            d_row,
+            r_row,
+            *_sb_style_rows("sbopt", vstyle),
+            [
+                {"text": "🎨 Ganti Jenis Video", "callback_data": "sbopt:style:next"},
+                {"text": "🎭 Ganti Genre", "callback_data": "sbopt:genre:next"},
+            ],
+            [{"text": "❌ Batal", "callback_data": "act:sb_menu"}],
+        ]
+    }
+    return text, markup
+
+
+def _sb_manual_panel_content(chat_id: int) -> tuple[str, dict]:
+    o = _sb_opts_for(chat_id)
+    vstyle = o.get("visual_style", "")
+    style_lbl = _VIDEO_STYLE_MAP.get(vstyle, ("Auto (Bebas)", "", ""))[0]
+    d_row = [{"text": f"{'✅ ' if o['duration'] == d else ''}{d}d", "callback_data": f"sbmopt:dur:{d}"} for d in (6, 10, 15, 20, 30)]
+    r_row = [{"text": f"{'✅ ' if o['aspect_ratio'] == r else ''}{r}", "callback_data": f"sbmopt:ar:{r}"} for r in ("9:16", "16:9", "1:1")]
+    text = (
+        "✍️ <b>Buat Storyboard Manual</b>\n\n"
+        f"• Durasi Default: <b>{o['duration']}d</b> | Rasio Default: <b>{o['aspect_ratio']}</b> | Gaya: <b>{style_lbl}</b>\n\n"
+        "Anda bisa kirim <b>teks langsung</b> atau kirim <b>file <code>.txt</code></b> (bebas panjang episode):\n"
+        "1) <b>Skrip lengkap per blok</b> (<code>EPISODE 1: Judul</code>, <code>CHARACTERS:</code>, <code>Shot 1...</code> — gaya 2D/rasio/durasi otomatis terbaca), atau\n"
+        "2) <b>Daftar singkat per baris</b>:\n"
+        "<code>Petualangan Kucing\nGaya: 2D cartoon animation\n1. Kucing menemukan peta\n2. Kucing menyeberangi jembatan</code>"
+    )
+    markup = {"inline_keyboard": [d_row, r_row, *_sb_style_rows("sbmopt", vstyle), [{"text": "❌ Batal", "callback_data": "act:sb_menu"}]]}
     return text, markup
 
 
@@ -2112,6 +2424,9 @@ def handle_sb_menu(chat_id: int, msg_id: int | None = None, edit_msg_id: int | N
         {"text": "✨ Buat dengan AI", "callback_data": "act:sb_new_ai"},
         {"text": "✍️ Tulis Manual", "callback_data": "act:sb_new_manual"},
     ])
+    rows.append([
+        {"text": "📄 Analisa File TXT (AI)", "callback_data": "act:sb_txt_ai"},
+    ])
     rows.append([{"text": "🏠 Menu Utama", "callback_data": "act:menu"}])
     text = (
         "📖 <b>Storyboard & Serial Video</b>\n\n"
@@ -2123,6 +2438,43 @@ def handle_sb_menu(chat_id: int, msg_id: int | None = None, edit_msg_id: int | N
         edit_text(chat_id, edit_msg_id, text, reply_markup=markup, parse_mode="HTML")
     else:
         send_text(chat_id, text, reply_to=msg_id, reply_markup=markup, parse_mode="HTML")
+
+
+def _sb_meta_panel(chat_id: int, sb_id: str) -> tuple[str, dict]:
+    sb = storyboard.get_storyboard(sb_id) or {}
+    vstyle = sb.get("visual_style") or ""
+    style_lbl = _VIDEO_STYLE_MAP.get(vstyle, ("Auto (Bebas)", "", ""))[0]
+    vs_row = [
+        {"text": "🎨 Ganti Jenis Video", "callback_data": f"sb_m_style:{sb_id}"},
+        {"text": "🎭 Ganti Genre", "callback_data": f"sb_m_genre:{sb_id}"},
+    ]
+    pres_row1 = [
+        {"text": f"{'✅ ' if vstyle == k else ''}{lbl}", "callback_data": f"sb_m_vs:{sb_id}:{k}"}
+        for k, lbl in (("", "Auto"), ("2d", "2D"), ("anime", "Anime"), ("3d", "3D"))
+    ]
+    pres_row2 = [
+        {"text": f"{'✅ ' if vstyle == k else ''}{lbl}", "callback_data": f"sb_m_vs:{sb_id}:{k}"}
+        for k, lbl in (("real", "Real"), ("clay", "Clay"), ("pixel", "Pixel"), ("comic", "Komik"))
+    ]
+    rows = [
+        vs_row,
+        pres_row1,
+        pres_row2,
+        [{"text": "✏️ Edit Teks Gaya & Karakter", "callback_data": f"sb_edit_meta:{sb_id}"}],
+    ]
+    if sb.get("pinned_account_id"):
+        rows.append([{"text": "🔓 Lepas Kunci Akun Proyek", "callback_data": f"sb_unpin:{sb_id}"}])
+    rows.append([{"text": "⬅️ Kembali ke Storyboard", "callback_data": f"sb_view:{sb_id}"}])
+    txt = (
+        f"🎨 <b>Atur Gaya, Genre & Kontinuitas — {html.escape(str(sb.get('title') or ''))}</b>\n\n"
+        f"• Preset Gaya Visual: <b>{style_lbl}</b>\n"
+        f"• Jenis Video: <b>{html.escape(str(sb.get('video_style') or 'Bebas'))}</b>\n"
+        f"• Genre Cerita: <b>{html.escape(str(sb.get('genre') or 'Bebas'))}</b>\n"
+        f"• Akun Terkunci: <code>{html.escape(str(sb.get('pinned_account_id') or '- (Otomatis saat render)'))}</code>\n"
+        f"• Deskripsi Gaya: <i>{html.escape(str(sb.get('style') or '-')[:180])}</i>\n"
+        f"• Karakter: <i>{html.escape(str(sb.get('characters') or '-')[:180])}</i>"
+    )
+    return txt, {"inline_keyboard": rows}
 
 
 def handle_sb_view(chat_id: int, sb_id: str, msg_id: int | None = None, edit_msg_id: int | None = None):
@@ -2142,11 +2494,22 @@ def handle_sb_view(chat_id: int, sb_id: str, msg_id: int | None = None, edit_msg
     for e in eps[:12]:
         icon = "✅" if e.get("status") == "done" else ("❌" if e.get("status") == "failed" else "⏳")
         ep_lines.append(f"{icon} <b>Ep {e['num']}</b>: {str(e.get('title') or '')[:35]} — <i>{str(e.get('prompt') or '')[:55]}...</i>")
+    if len(eps) > 12:
+        ep_lines.append(f"<i>... dan {len(eps) - 12} episode lainnya (klik Pilih / Edit Ep)</i>")
 
+    extra_meta = []
+    if sb.get("video_style"):
+        extra_meta.append(f"Jenis: <b>{html.escape(str(sb['video_style']))}</b>")
+    if sb.get("genre"):
+        extra_meta.append(f"Genre: <b>{html.escape(str(sb['genre']))}</b>")
+    if sb.get("pinned_account_id"):
+        extra_meta.append(f"Akun Terkunci: <code>{html.escape(str(sb['pinned_account_id']))}</code>")
+    extra_meta_line = f"• {' | '.join(extra_meta)}\n" if extra_meta else ""
     text = (
         f"📖 <b>{sb.get('title')}</b> (<code>{sb['id']}</code>)\n\n"
-        f"• Gaya: <i>{str(sb.get('style') or '-')[:120]}</i>\n"
-        f"• Karakter: <i>{str(sb.get('characters') or '-')[:140]}</i>\n"
+        f"• Gaya: <i>{html.escape(str(sb.get('style') or 'Auto (sesuai prompt episode)')[:140])}</i>\n"
+        f"{extra_meta_line}"
+        f"• Karakter: <i>{html.escape(str(sb.get('characters') or '-')[:140])}</i>\n"
         f"• Format: <b>{sb.get('duration')}d</b> | <b>{sb.get('aspect_ratio')}</b> | Foto Ref: <b>{ref_cnt}</b>\n"
         f"• Transisi AI: <b>{_TRANS_LABELS.get(trans, trans)}</b>\n"
         f"• Transisi Edit: <b>{video_merge.EDIT_TRANSITION_LABELS.get(edit_trans, edit_trans)}</b> | Audit Dialog: <b>{'ON' if speech_qc else 'OFF'}</b>\n"
@@ -2171,8 +2534,10 @@ def handle_sb_view(chat_id: int, sb_id: str, msg_id: int | None = None, edit_msg
         {"text": "🎚 Transisi Edit", "callback_data": f"sb_mtrans:{sb['id']}"},
         {"text": f"🎙 Dialog: {'ON' if speech_qc else 'OFF'}", "callback_data": f"sb_speech_qc:{sb['id']}"},
     ])
+    skip_on = bool(sb.get("skip_on_fail"))
     rows.append([
-        {"text": "✏️ Edit Gaya/Karakter", "callback_data": f"sb_edit_meta:{sb['id']}"},
+        {"text": "🎨 Atur Gaya/Genre", "callback_data": f"sb_meta_menu:{sb['id']}"},
+        {"text": f"⏭ Skip Gagal: {'ON' if skip_on else 'OFF'}", "callback_data": f"sb_skipfail:{sb['id']}"},
     ])
     if done_cnt >= 2:
         rows.append([
@@ -2212,7 +2577,7 @@ def _render_one_sb_episode(
 
     own_job = None
     if job is None:
-        own_job = _new_job(chat_id, "sb_ep", f"{sb.get('title', 'Serial')[:18]} Ep {ep_num}")
+        own_job = _new_job(chat_id, "sb_ep", f"{sb.get('title', 'Serial')[:18]} Ep {ep_num}", target_id=sb_id)
         job = own_job
 
     status_msg_id = send_text(
@@ -2295,25 +2660,74 @@ def _render_one_sb_episode(
         _finish_job(own_job)
 
 
-def _handle_sb_auto_render(chat_id: int, sb_id: str):
+def _soften_sb_episode_prompt(sb_id: str, ep_num: int) -> bool:
+    """Minta AI menghaluskan prompt episode yang ditolak agar aman dirender ulang."""
+    sb = storyboard.get_storyboard(sb_id)
+    if not sb:
+        return False
+    ep = next((e for e in (sb.get("episodes") or []) if e.get("num") == ep_num), None)
+    if not ep:
+        return False
+    sys_msg = (
+        "Kamu adalah editor skrip video AI. Tulis ulang prompt adegan berikut agar 100% aman dari filter kebijakan "
+        "(hindari kata kekerasan eksplisit, kecelakaan parah, atau istilah sensitif), namun tetap pertahankan tokoh, "
+        "gaya visual, alur cerita, dan suasana dramatisnya secara sinematik. Balas HANYA teks prompt barunya saja."
+    )
+    user_msg = (
+        f"Judul serial: {sb.get('title')}\nGaya: {sb.get('style')}\nKarakter: {sb.get('characters')}\n"
+        f"Episode {ep_num} ({ep.get('title')}): {ep.get('prompt')}"
+    )
+    try:
+        r = requests.post(
+            f"{API_BASE}/v1/chat/completions",
+            headers=_auth_headers(),
+            json={
+                "model": "gpt-4o",
+                "messages": [{"role": "system", "content": sys_msg}, {"role": "user", "content": user_msg}],
+                "stream": False,
+            },
+            timeout=CFG.chat_timeout + 20,
+        )
+        if not r.ok:
+            return False
+        new_p = (((r.json().get("choices") or [{}])[0]).get("message") or {}).get("content") or ""
+        new_p = new_p.strip()
+        if not new_p:
+            return False
+        ep["prompt"] = new_p
+        ep["summary"] = new_p[:160]
+        ep["status"] = "pending"
+        storyboard.save_storyboard(sb)
+        return True
+    except Exception:
+        return False
+
+
+def _handle_sb_auto_render(chat_id: int, sb_id: str, start_ep: int | None = None):
     sb = storyboard.get_storyboard(sb_id)
     if not sb or not _can_access_owned(sb, chat_id):
         send_text(chat_id, "❌ Storyboard tidak ditemukan.")
         return
-    pending_eps = [e["num"] for e in (sb.get("episodes") or []) if e.get("status") != "done"]
+    pending_eps = [
+        e["num"] for e in (sb.get("episodes") or [])
+        if e.get("status") != "done" and (start_ep is None or e.get("num", 0) >= start_ep)
+    ]
     if not pending_eps:
         send_text(chat_id, "✅ Semua episode di storyboard ini sudah selesai dirender!", reply_markup={"inline_keyboard": [[{"text": "📖 Buka Storyboard", "callback_data": f"sb_view:{sb_id}"}]]})
         return
-    job = _new_job(chat_id, "sb_auto", f"Serial: {sb.get('title', 'Serial')[:22]}")
+    job = _new_job(chat_id, "sb_auto", f"Serial: {sb.get('title', 'Serial')[:22]}", target_id=sb_id)
+    skip_mode = bool(sb.get("skip_on_fail"))
     send_text(
         chat_id,
-        f"⚡ Memulai render berantai untuk <b>{len(pending_eps)} episode</b>...",
+        f"⚡ Memulai render berantai untuk <b>{len(pending_eps)} episode</b>..."
+        + (" <i>(Mode Auto-Skip Gagal: ON)</i>" if skip_mode else ""),
         reply_markup=_stop_job_markup(job),
         parse_mode="HTML",
     )
     ok_cnt = 0
+    fail_eps: list[int] = []
     try:
-        for ep_num in pending_eps:
+        for idx_p, ep_num in enumerate(pending_eps):
             if job["cancel_event"].is_set():
                 send_text(
                     chat_id,
@@ -2324,16 +2738,33 @@ def _handle_sb_auto_render(chat_id: int, sb_id: str):
             ok = _render_one_sb_episode(chat_id, sb_id, ep_num, show_controls=False, job=job)
             if ok:
                 ok_cnt += 1
-            else:
-                msg_stop = (
-                    f"🛑 Render berantai dihentikan di Episode {ep_num}."
-                    if job["cancel_event"].is_set()
-                    else f"⚠️ Render berantai berhenti di Episode {ep_num}. Anda bisa melanjutkan manual dari Storyboard."
-                )
+            elif job["cancel_event"].is_set():
                 send_text(
                     chat_id,
-                    msg_stop,
+                    f"🛑 Render berantai dihentikan di Episode {ep_num}.",
                     reply_markup={"inline_keyboard": [[{"text": "📖 Buka Storyboard", "callback_data": f"sb_view:{sb_id}"}]]},
+                )
+                return
+            elif skip_mode:
+                fail_eps.append(ep_num)
+                send_text(chat_id, f"⚠️ Episode {ep_num} gagal dirender, otomatis lanjut ke episode berikutnya...")
+                continue
+            else:
+                next_ep = pending_eps[idx_p + 1] if idx_p + 1 < len(pending_eps) else None
+                rows = [
+                    [
+                        {"text": f"🔄 Coba Ulang Ep {ep_num}", "callback_data": f"sb_render:{sb_id}:{ep_num}"},
+                        {"text": f"✨ Haluskan AI Ep {ep_num}", "callback_data": f"sb_aifix:{sb_id}:{ep_num}"},
+                    ]
+                ]
+                if next_ep is not None:
+                    rows.append([{"text": f"⏭ Lewati Ep {ep_num} & Lanjut Ep {next_ep}", "callback_data": f"sb_autofrom:{sb_id}:{next_ep}"}])
+                rows.append([{"text": "📖 Buka Storyboard", "callback_data": f"sb_view:{sb_id}"}])
+                send_text(
+                    chat_id,
+                    f"⚠️ Render berantai berhenti di <b>Episode {ep_num}</b>.\nPilih coba ulang, haluskan prompt via AI, atau lewati ke episode berikutnya:",
+                    reply_markup={"inline_keyboard": rows},
+                    parse_mode="HTML",
                 )
                 return
     finally:
@@ -2344,7 +2775,13 @@ def _handle_sb_auto_render(chat_id: int, sb_id: str):
     if done_cnt >= 2:
         rows.append([{"text": f"🎞 Gabung {done_cnt} Episode Jadi 1 Video", "callback_data": f"sb_merge:{sb_id}"}])
     rows.append([{"text": "📖 Buka Storyboard", "callback_data": f"sb_view:{sb_id}"}])
-    send_text(chat_id, f"🏁 Selesai! <b>{ok_cnt}/{len(pending_eps)} episode</b> berhasil dirender.", reply_markup={"inline_keyboard": rows}, parse_mode="HTML")
+    skip_note = f"\n• Dilewati (gagal): <code>{', '.join(f'Ep {n}' for n in fail_eps)}</code>" if fail_eps else ""
+    send_text(
+        chat_id,
+        f"🏁 Selesai! <b>{ok_cnt}/{len(pending_eps)} episode</b> berhasil dirender.{skip_note}",
+        reply_markup={"inline_keyboard": rows},
+        parse_mode="HTML",
+    )
 
 
 def _make_throttled_progress_cb(chat_id: int, status_msg_id: int):
@@ -2604,6 +3041,8 @@ def handle_nar_view(chat_id: int, proj_id: str, msg_id: int | None = None, edit_
     ref_cnt = len(proj.get("ref_images") or [])
     edit_trans = proj.get("edit_transition") or "cut"
     speech_qc = bool(proj.get("speech_qc"))
+    burn_sub = bool(proj.get("burn_subtitles"))
+    skip_on = bool(proj.get("skip_on_fail"))
 
     lines = []
     for s in segs[:14]:
@@ -2613,11 +3052,12 @@ def handle_nar_view(chat_id: int, proj_id: str, msg_id: int | None = None, edit_
     if len(segs) > 14:
         lines.append(f"<i>... dan {len(segs) - 14} segmen lainnya (klik Kelola Segmen)</i>")
 
+    pin_line = f"\n• Akun Terkunci: <code>{html.escape(str(proj['pinned_account_id']))}</code>" if proj.get("pinned_account_id") else ""
     text = (
         f"🎙 <b>{proj.get('title')}</b> (<code>{proj['id']}</code>)\n\n"
-        f"• Audio Asli: <b>{int(proj.get('audio_duration') or 0)} detik</b> | Rasio: <b>{proj.get('aspect_ratio')}</b>\n"
+        f"• Audio Asli: <b>{int(proj.get('audio_duration') or 0)} detik</b> | Rasio: <b>{proj.get('aspect_ratio')}</b>{pin_line}\n"
         f"• Segmen: <b>{nar_cnt} Narasi</b> + <b>{ins_cnt} Sisipan Kisah</b> | Foto Ref: <b>{ref_cnt}</b>\n"
-        f"• Transisi Edit: <b>{video_merge.EDIT_TRANSITION_LABELS.get(edit_trans, edit_trans)}</b> | Audit Dialog: <b>{'ON' if speech_qc else 'OFF'}</b>\n"
+        f"• Edit: <b>{video_merge.EDIT_TRANSITION_LABELS.get(edit_trans, edit_trans)}</b> | Dialog: <b>{'ON' if speech_qc else 'OFF'}</b> | Sub: <b>{'ON' if burn_sub else 'OFF'}</b>\n"
         f"• Progres: <b>{done_cnt}/{len(segs)} Segmen</b>\n\n"
         + "\n".join(lines)
     )
@@ -2635,6 +3075,12 @@ def handle_nar_view(chat_id: int, proj_id: str, msg_id: int | None = None, edit_
         {"text": "🎚 Transisi Edit", "callback_data": f"nar_mtrans:{proj_id}"},
         {"text": f"🎙 Dialog: {'ON' if speech_qc else 'OFF'}", "callback_data": f"nar_speech_qc:{proj_id}"},
     ])
+    rows.append([
+        {"text": f"💬 Subtitle: {'ON' if burn_sub else 'OFF'}", "callback_data": f"nar_sub:{proj_id}"},
+        {"text": f"⏭ Skip Gagal: {'ON' if skip_on else 'OFF'}", "callback_data": f"nar_skipfail:{proj_id}"},
+    ])
+    if proj.get("pinned_account_id"):
+        rows.append([{"text": "🔓 Lepas Kunci Akun Proyek", "callback_data": f"nar_unpin:{proj_id}"}])
     if done_cnt >= 2:
         rows.append([
             {"text": f"🔍 Audit QC ({done_cnt})", "callback_data": f"nar_audit:{proj_id}"},
@@ -2673,7 +3119,7 @@ def _render_one_nar_segment(
 
     own_job = None
     if job is None:
-        own_job = _new_job(chat_id, "nar_seg", f"{proj.get('title', 'Narasi')[:18]} Seg {seg_num}")
+        own_job = _new_job(chat_id, "nar_seg", f"{proj.get('title', 'Narasi')[:18]} Seg {seg_num}", target_id=proj_id)
         job = own_job
 
     kind_lbl = "🎙 Narasi" if seg.get("kind") == "narration" else "🎭 Sisipan Kisah"
@@ -2725,6 +3171,10 @@ def _render_one_nar_segment(
 
         edit_text(chat_id, status_msg_id, f"🎚 Menyelaraskan audio narasi Segmen {seg_num}/{len(segs)}...")
         mixed_path = narration_studio.mix_segment_audio(proj, seg, raw_path)
+        acc_id = st.get("account") or ""
+        if acc_id:
+            seg["account_id"] = acc_id
+            proj["pinned_account_id"] = acc_id
         seg["status"] = "done"
         seg["task_id"] = st.get("id") or ""
         seg["raw_filename"] = raw_fn
@@ -2768,25 +3218,31 @@ def _render_one_nar_segment(
         _finish_job(own_job)
 
 
-def _handle_nar_auto_render(chat_id: int, proj_id: str):
+def _handle_nar_auto_render(chat_id: int, proj_id: str, start_seg: int | None = None):
     proj = narration_studio.get_project(proj_id)
     if not proj or not _can_access_owned(proj, chat_id):
         send_text(chat_id, "❌ Proyek tidak ditemukan.")
         return
-    pending = [s["num"] for s in (proj.get("segments") or []) if s.get("status") != "done"]
+    pending = [
+        s["num"] for s in (proj.get("segments") or [])
+        if s.get("status") != "done" and (start_seg is None or s.get("num", 0) >= start_seg)
+    ]
     if not pending:
         send_text(chat_id, "✅ Semua segmen sudah selesai dirender!", reply_markup={"inline_keyboard": [[{"text": "🎙 Buka Proyek", "callback_data": f"nar_view:{proj_id}"}]]})
         return
-    job = _new_job(chat_id, "nar_auto", f"Narasi: {proj.get('title', 'Narasi')[:22]}")
+    job = _new_job(chat_id, "nar_auto", f"Narasi: {proj.get('title', 'Narasi')[:22]}", target_id=proj_id)
+    skip_mode = bool(proj.get("skip_on_fail"))
     send_text(
         chat_id,
-        f"⚡ Memulai render berantai untuk <b>{len(pending)} segmen</b>...",
+        f"⚡ Memulai render berantai untuk <b>{len(pending)} segmen</b>..."
+        + (" <i>(Mode Auto-Skip Gagal: ON)</i>" if skip_mode else ""),
         reply_markup=_stop_job_markup(job),
         parse_mode="HTML",
     )
     ok_cnt = 0
+    fail_segs: list[int] = []
     try:
-        for seg_num in pending:
+        for idx_s, seg_num in enumerate(pending):
             if job["cancel_event"].is_set():
                 send_text(
                     chat_id,
@@ -2796,16 +3252,27 @@ def _handle_nar_auto_render(chat_id: int, proj_id: str):
                 return
             if _render_one_nar_segment(chat_id, proj_id, seg_num, show_controls=False, job=job):
                 ok_cnt += 1
-            else:
-                msg_stop = (
-                    f"🛑 Render berantai dihentikan di Segmen {seg_num}."
-                    if job["cancel_event"].is_set()
-                    else f"⚠️ Render berhenti di Segmen {seg_num}. Lanjutkan dari Proyek Narasi."
-                )
+            elif job["cancel_event"].is_set():
                 send_text(
                     chat_id,
-                    msg_stop,
+                    f"🛑 Render berantai dihentikan di Segmen {seg_num}.",
                     reply_markup={"inline_keyboard": [[{"text": "🎙 Buka Proyek", "callback_data": f"nar_view:{proj_id}"}]]},
+                )
+                return
+            elif skip_mode:
+                fail_segs.append(seg_num)
+                send_text(chat_id, f"⚠️ Segmen {seg_num} gagal dirender, lanjut ke segmen berikutnya...")
+                continue
+            else:
+                next_seg = pending[idx_s + 1] if idx_s + 1 < len(pending) else None
+                rows = [[{"text": f"🔄 Coba Ulang Seg {seg_num}", "callback_data": f"nar_render:{proj_id}:{seg_num}"}]]
+                if next_seg is not None:
+                    rows.append([{"text": f"⏭ Lewati Seg {seg_num} & Lanjut Seg {next_seg}", "callback_data": f"nar_autofrom:{proj_id}:{next_seg}"}])
+                rows.append([{"text": "🎙 Buka Proyek", "callback_data": f"nar_view:{proj_id}"}])
+                send_text(
+                    chat_id,
+                    f"⚠️ Render berhenti di Segmen {seg_num}.",
+                    reply_markup={"inline_keyboard": rows},
                 )
                 return
     finally:
@@ -2816,7 +3283,13 @@ def _handle_nar_auto_render(chat_id: int, proj_id: str):
     if done_cnt >= 2:
         rows.append([{"text": f"🎞 Gabung {done_cnt} Segmen Jadi Film Utuh", "callback_data": f"nar_merge:{proj_id}"}])
     rows.append([{"text": "🎙 Buka Proyek", "callback_data": f"nar_view:{proj_id}"}])
-    send_text(chat_id, f"🏁 Selesai! <b>{ok_cnt}/{len(pending)} segmen</b> berhasil dirender.", reply_markup={"inline_keyboard": rows}, parse_mode="HTML")
+    skip_note = f"\n• Dilewati (gagal): <code>{', '.join(f'Seg {n}' for n in fail_segs)}</code>" if fail_segs else ""
+    send_text(
+        chat_id,
+        f"🏁 Selesai! <b>{ok_cnt}/{len(pending)} segmen</b> berhasil dirender.{skip_note}",
+        reply_markup={"inline_keyboard": rows},
+        parse_mode="HTML",
+    )
 
 
 def _handle_nar_merge(chat_id: int, proj_id: str, force: bool = False):
@@ -2911,6 +3384,78 @@ def handle_gdrive_menu(chat_id: int, msg_id: int | None = None, edit_msg_id: int
         edit_text(chat_id, edit_msg_id, text, reply_markup=markup, parse_mode="HTML")
     else:
         send_text(chat_id, text, reply_to=msg_id, reply_markup=markup, parse_mode="HTML")
+
+
+def _process_nar_audio_obj(chat_id: int, msg_id: int | None, audio_obj: dict, theme: str):
+    fsize = int(audio_obj.get("file_size") or 0)
+    if fsize > 20 * 1024 * 1024:
+        send_text(
+            chat_id,
+            "⚠️ Ukuran audio melebihi batas download Bot Telegram (20 MB).\n"
+            "Silakan kirim versi <code>.mp3/.m4a</code> (< 20 MB) atau kirimkan <b>path file lokal Linux</b>-nya di menu <b>Studio Narasi</b>.",
+            reply_to=msg_id,
+            parse_mode="HTML",
+        )
+        return
+    try:
+        fpath, raw_audio = _download_tg_file_bytes(audio_obj["file_id"])
+        ext = os.path.splitext(audio_obj.get("file_name") or fpath)[1] or ".ogg"
+        narration_studio.ensure_dirs()
+        saved_audio = os.path.join(narration_studio.NAR_AUDIO_DIR, f"audio_{int(time.time())}{ext}")
+        with open(saved_audio, "wb") as af:
+            af.write(raw_audio)
+        _start_nar_from_audio_path(chat_id, msg_id, saved_audio, theme)
+    except Exception as exc:
+        send_text(chat_id, f"❌ Gagal mengunduh audio dari Telegram: {exc}", reply_to=msg_id)
+
+
+def _detect_chat_intent(text: str) -> tuple[str, str] | None:
+    """Deteksi perintah bahasa alami di chat normal agar tidak salah dianggap obrolan biasa."""
+    s = (text or "").strip()
+    if not s or s.endswith("?"):
+        return None
+    low = s.lower().strip()
+    if re.match(
+        r"^(?:kenapa|mengapa|apa(?:kah)?|bagaimana|gimana|kapan|siapa|dimana|di\s+mana|"
+        r"berapa|bisakah|bisa\s+tidak|mau\s+tanya|tolong\s+jelaskan|explain|why|what|how)\b",
+        low,
+    ):
+        return None
+    if len(s) <= 45:
+        if re.match(r"^(?:buka\s+)?menu(?:\s+utama)?$", low):
+            return ("menu", "")
+        if re.match(r"^(?:cek\s+)?status(?:\s+server)?$", low):
+            return ("status", "")
+        if re.match(r"^(?:cek\s+)?ip(?:\s+server)?$", low):
+            return ("ip", "")
+        if re.match(r"^(?:lihat\s+|cek\s+|daftar\s+)?akun(?:\s+muse)?$", low):
+            return ("accounts", "")
+        if re.match(r"^(?:stop|hentikan)(?:\s+semua|\s+proses)?$", low):
+            return ("stop", "")
+        if re.match(r"^(?:buka\s+)?(?:studio\s+)?narasi$", low):
+            return ("narasi", "")
+        if re.match(r"^(?:buka\s+)?(?:menu\s+)?(?:storyboard|serial)$", low):
+            return ("storyboard", "")
+
+    m_vid = re.match(
+        r"^(?:tolong\s+)?(?:buat(?:kan|in)?|bikin(?:kan|in)?|generate|render|jadikan)\s+"
+        r"(?:sebuah\s+)?video\b(?:\s+(?:tentang|dari|dengan|berupa|ini))*\s*[:\-]?\s*(.+)$",
+        s,
+        re.I | re.S,
+    )
+    if m_vid and len(m_vid.group(1).strip()) >= 3:
+        return ("video", m_vid.group(1).strip())
+
+    m_img = re.match(
+        r"^(?:tolong\s+)?(?:buat(?:kan|in)?|bikin(?:kan|in)?|generate|lukis(?:kan)?|gambar(?:kan)?|"
+        r"edit(?:kan)?|ubah(?:kan)?)\s+(?:sebuah\s+)?(?:gambar|foto|ilustrasi|image|picture)\b"
+        r"(?:\s+(?:tentang|dari|dengan|ini|menjadi|jadi))*\s*[:\-]?\s*(.+)$",
+        s,
+        re.I | re.S,
+    )
+    if m_img and len(m_img.group(1).strip()) >= 3:
+        return ("img", m_img.group(1).strip())
+    return None
 
 
 def handle_chat(chat_id: int, msg_id: int, text: str, image_data_url: str | None = None):
@@ -3057,6 +3602,163 @@ def _dispatch_callback(chat_id: int, msg_id: int | None, data: str):
             reply_markup=_back_menu_markup(),
             parse_mode="HTML",
         )
+    elif data.startswith("chatphoto:"):
+        act = data.split(":", 1)[1]
+        with _STATE_LOCK:
+            saved = PENDING_CHAT_PHOTO.get(chat_id)
+        if act == "cancel":
+            with _STATE_LOCK:
+                PENDING_CHAT_PHOTO.pop(chat_id, None)
+            if PENDING_ACTION.get(chat_id) in ("chatphoto_video", "chatphoto_img"):
+                PENDING_ACTION.pop(chat_id, None)
+            edit_text(chat_id, msg_id, "❌ Dibatalkan.", reply_markup=_back_menu_markup())
+            return
+        if not saved:
+            edit_text(chat_id, msg_id, "⚠️ Gambar sesi sebelumnya sudah kedaluwarsa. Silakan kirim ulang gambarnya.", reply_markup=_back_menu_markup())
+            return
+        img_url = saved["image_url"]
+        img_urls = saved.get("image_urls") or ([img_url] if img_url else [])
+        caption = saved.get("caption") or ""
+        orig_mid = saved.get("msg_id")
+        if act == "video":
+            if caption:
+                with _STATE_LOCK:
+                    PENDING_CHAT_PHOTO.pop(chat_id, None)
+                try:
+                    tg_call("deleteMessage", {"chat_id": chat_id, "message_id": msg_id})
+                except Exception:
+                    pass
+                handle_video(chat_id, orig_mid, caption, image_data_urls=img_urls)
+            else:
+                PENDING_ACTION[chat_id] = "chatphoto_video"
+                edit_text(
+                    chat_id,
+                    msg_id,
+                    "🎬 <b>Jadikan Video (Image-to-Video)</b>\n\n"
+                    "Kirimkan deskripsi/prompt gerakannya ke chat ini, atau klik tombol di bawah untuk langsung menganimasikan gambar:",
+                    reply_markup={"inline_keyboard": [
+                        [{"text": "⚡ Langsung Animasikan", "callback_data": "chatphoto:video_now"}],
+                        [{"text": "❌ Batal", "callback_data": "chatphoto:cancel"}],
+                    ]},
+                    parse_mode="HTML",
+                )
+        elif act == "video_now":
+            with _STATE_LOCK:
+                PENDING_CHAT_PHOTO.pop(chat_id, None)
+            PENDING_ACTION.pop(chat_id, None)
+            try:
+                tg_call("deleteMessage", {"chat_id": chat_id, "message_id": msg_id})
+            except Exception:
+                pass
+            handle_video(chat_id, orig_mid, caption or "Animasikan gambar ini secara natural", image_data_urls=img_urls)
+        elif act == "img":
+            if caption:
+                with _STATE_LOCK:
+                    PENDING_CHAT_PHOTO.pop(chat_id, None)
+                try:
+                    tg_call("deleteMessage", {"chat_id": chat_id, "message_id": msg_id})
+                except Exception:
+                    pass
+                handle_image(chat_id, orig_mid, caption, image_data_urls=img_urls)
+            else:
+                PENDING_ACTION[chat_id] = "chatphoto_img"
+                edit_text(
+                    chat_id,
+                    msg_id,
+                    "🎨 <b>Edit Gambar (Image-to-Image)</b>\n\n"
+                    "Kirimkan instruksi perubahan gambarnya (contoh: <code>ubah menjadi gaya kartun 2D, ganti latar malam hari</code>):",
+                    reply_markup={"inline_keyboard": [[{"text": "❌ Batal", "callback_data": "chatphoto:cancel"}]]},
+                    parse_mode="HTML",
+                )
+        elif act == "chat":
+            with _STATE_LOCK:
+                PENDING_CHAT_PHOTO.pop(chat_id, None)
+            edit_text(chat_id, msg_id, "💬 Menganalisis gambar dengan AI...")
+            handle_chat(chat_id, orig_mid, caption or "Jelaskan gambar ini.", image_data_url=img_url)
+        elif act == "add_more":
+            for u in img_urls:
+                _add_ref_photo(chat_id, u)
+            cnt = len(_get_ref_photos(chat_id))
+            with _STATE_LOCK:
+                PENDING_CHAT_PHOTO.pop(chat_id, None)
+            PENDING_ACTION[chat_id] = "refbuf_video"
+            edit_text(
+                chat_id,
+                msg_id,
+                f"🖼 <b>Foto disimpan ke referensi ({cnt}/{MAX_REF_PHOTOS})!</b>\n\n"
+                "Kirim <b>foto berikutnya</b> (maks 5 foto) atau langsung ketik <b>prompt teks</b> untuk membuatnya sekarang:",
+                reply_markup={
+                    "inline_keyboard": [
+                        [
+                            {"text": f"🎬 Jadikan Video ({cnt} foto)", "callback_data": "chatphoto:run_video_buf"},
+                            {"text": f"🎨 Jadikan Gambar ({cnt} foto)", "callback_data": "chatphoto:run_img_buf"},
+                        ],
+                        [{"text": "🗑 Reset Foto", "callback_data": "act:refbuf_clr:video"}, {"text": "❌ Batal", "callback_data": "act:cancel"}],
+                    ]
+                },
+                parse_mode="HTML",
+            )
+    elif data in ("chatphoto:run_video_buf", "chatphoto:run_img_buf"):
+        is_vid = data.endswith("video_buf")
+        PENDING_ACTION[chat_id] = "refbuf_video" if is_vid else "refbuf_img"
+        cnt = len(_get_ref_photos(chat_id))
+        edit_text(
+            chat_id,
+            msg_id,
+            f"{'🎬' if is_vid else '🎨'} <b>{cnt} Foto Referensi Siap!</b>\n\nKirimkan prompt teksnya sekarang:",
+            reply_markup=_cancel_markup(),
+            parse_mode="HTML",
+        )
+    elif data.startswith("act:refbuf:"):
+        target = data.split(":", 2)[2]
+        PENDING_ACTION[chat_id] = f"refbuf_{target}"
+        cnt = len(_get_ref_photos(chat_id))
+        edit_text(
+            chat_id,
+            msg_id,
+            f"🖼 <b>Mode Kumpul Multi-Foto Referensi ({cnt}/{MAX_REF_PHOTOS})</b>\n\n"
+            "Kirimkan 1–5 foto (bisa satu per satu atau langsung album), lalu kirim <b>prompt teks</b> saat siap generate:",
+            reply_markup={
+                "inline_keyboard": [
+                    [{"text": "🗑 Reset Foto", "callback_data": f"act:refbuf_clr:{target}"}],
+                    [{"text": "⬅️ Kembali", "callback_data": "act:video_prompt" if target == "video" else "act:img_prompt"}],
+                ]
+            },
+            parse_mode="HTML",
+        )
+    elif data.startswith("act:refbuf_clr:"):
+        target = data.split(":", 2)[2]
+        _pop_ref_photos(chat_id)
+        if target == "img":
+            PENDING_ACTION[chat_id] = "img"
+            txt, markup = _image_panel_content(chat_id)
+        else:
+            PENDING_ACTION[chat_id] = "video"
+            txt, markup = _video_panel_content(chat_id)
+        edit_text(chat_id, msg_id, txt, reply_markup=markup, parse_mode="HTML")
+    elif data.startswith("mail_inbox_i:"):
+        idx = int(data.split(":", 1)[1])
+        addr = _get_recent_email(chat_id, idx)
+        _handle_mail_inbox(chat_id, addr or "", edit_msg_id=msg_id, idx=idx)
+    elif data.startswith("login_i:"):
+        idx = int(data.split(":", 1)[1])
+        addr = _get_recent_email(chat_id, idx)
+        if addr:
+            handle_login(chat_id, None, addr)
+        else:
+            edit_text(chat_id, msg_id, "❌ Email tidak ditemukan. Buat email baru di /newmail.", reply_markup=_back_menu_markup())
+    elif data.startswith("chataudio:"):
+        act = data.split(":", 1)[1]
+        with _STATE_LOCK:
+            saved_a = PENDING_CHAT_AUDIO.pop(chat_id, None)
+        if act == "cancel" or not saved_a:
+            edit_text(chat_id, msg_id, "❌ Dibatalkan." if act == "cancel" else "⚠️ File audio sudah kedaluwarsa. Kirim ulang audionya.", reply_markup=_back_menu_markup())
+            return
+        try:
+            tg_call("deleteMessage", {"chat_id": chat_id, "message_id": msg_id})
+        except Exception:
+            pass
+        _process_nar_audio_obj(chat_id, saved_a.get("msg_id"), saved_a["audio_obj"], saved_a.get("caption") or "")
     elif data == "act:my_billing":
         handle_my_billing(chat_id, edit_msg_id=msg_id)
     elif data == "act:bill_menu":
@@ -3295,14 +3997,25 @@ def _dispatch_callback(chat_id: int, msg_id: int | None, data: str):
             },
             parse_mode="HTML",
         )
+    elif data == "act:ovpn_auto_toggle":
+        st = vpn_ovpn.get_state()
+        new_val = not bool(st.get("auto_reconnect", True))
+        vpn_ovpn.set_auto_reconnect(new_val)
+        if new_val:
+            up, _ = vpn_ovpn.is_connected()
+            if not up:
+                edit_text(chat_id, msg_id, "🔄 Auto-Reconnect diaktifkan. Menghubungkan VPN...")
+                vpn_ovpn.ensure_connected()
+        handle_ovpn_menu(chat_id, edit_msg_id=msg_id)
     elif data == "act:ovpn_disc":
         edit_text(chat_id, msg_id, "🔌 Memutuskan OpenVPN...")
-        ok, detail = vpn_ovpn.disconnect()
+        ok, detail = vpn_ovpn.disconnect(manual=True)
         ip_info = _get_ip_info()
         edit_text(
             chat_id,
             msg_id,
-            f"{'✅' if ok else '❌'} {detail}\n• IP Publik: <code>{ip_info['public_ip']}</code>",
+            f"{'✅' if ok else '❌'} {detail}\n• IP Publik: <code>{ip_info['public_ip']}</code>\n"
+            "<i>Auto-Reconnect dijeda sementara sampai Anda hubungkan lagi atau aktifkan di menu VPN.</i>",
             reply_markup={
                 "inline_keyboard": [
                     [{"text": "🛡 Menu VPN", "callback_data": "act:ovpn_menu"}, {"text": "🏠 Menu Utama", "callback_data": "act:menu"}]
@@ -3386,10 +4099,6 @@ def _dispatch_callback(chat_id: int, msg_id: int | None, data: str):
         handle_accounts(chat_id, edit_msg_id=msg_id)
     elif data == "act:newmail":
         handle_newmail(chat_id, edit_msg_id=msg_id)
-    elif data == "act:inbox_prompt":
-        handle_inbox_prompt(chat_id, edit_msg_id=msg_id)
-    elif data.startswith("inbox:"):
-        handle_inbox(chat_id, data.split(":", 1)[1], edit_msg_id=msg_id)
     elif data == "act:login_prompt":
         PENDING_ACTION[chat_id] = "login"
         edit_text(
@@ -3513,9 +4222,10 @@ def _dispatch_callback(chat_id: int, msg_id: int | None, data: str):
         PENDING_ACTION[chat_id] = "sb_new_ai"
         txt, markup = _sb_ai_panel_content(chat_id)
         edit_text(chat_id, msg_id, txt, reply_markup=markup, parse_mode="HTML")
-    elif data.startswith("sbopt:"):
-        PENDING_ACTION[chat_id] = "sb_new_ai"
-        _, key, val = data.split(":", 2)
+    elif data.startswith("sbopt:") or data.startswith("sbmopt:"):
+        prefix, key, val = data.split(":", 2)
+        is_manual = prefix == "sbmopt"
+        PENDING_ACTION[chat_id] = "sb_new_manual" if is_manual else "sb_new_ai"
         o = _sb_opts_for(chat_id)
         if key == "num":
             o["num_episodes"] = int(val)
@@ -3523,30 +4233,37 @@ def _dispatch_callback(chat_id: int, msg_id: int | None, data: str):
             o["duration"] = int(val)
         elif key == "ar":
             o["aspect_ratio"] = val
+        elif key == "vstyle":
+            o["visual_style"] = val
         elif key == "style":
             cur = o.get("video_style") or ""
             o["video_style"] = _SB_VIDEO_STYLES[
                 (_SB_VIDEO_STYLES.index(cur) + 1) % len(_SB_VIDEO_STYLES)
-                if cur in _SB_VIDEO_STYLES else 1]
+                if cur in _SB_VIDEO_STYLES else 1
+            ]
         elif key == "genre":
             cur = o.get("genre") or ""
             o["genre"] = _SB_GENRES[
                 (_SB_GENRES.index(cur) + 1) % len(_SB_GENRES)
-                if cur in _SB_GENRES else 1]
+                if cur in _SB_GENRES else 1
+            ]
         _save_session_state(chat_id)
-        txt, markup = _sb_ai_panel_content(chat_id)
+        txt, markup = _sb_manual_panel_content(chat_id) if is_manual else _sb_ai_panel_content(chat_id)
         edit_text(chat_id, msg_id, txt, reply_markup=markup, parse_mode="HTML")
+    elif data == "act:sb_txt_ai":
+        PENDING_ACTION[chat_id] = "sb_txt_ai"
+        o = _sb_opts_for(chat_id)
+        txt = (
+            "📄 <b>Analisa File TXT Storyboard dengan AI</b>\n\n"
+            f"• Format Default: <b>{o['duration']}d</b> | <b>{o['aspect_ratio']}</b>\n"
+            "Kirimkan <b>file <code>.txt</code> / <code>.md</code></b> (atau tempel teks naskah/cerita bebas), "
+            "lalu AI akan memecahnya otomatis menjadi storyboard serial yang siap dirender (maks 30 episode)."
+        )
+        edit_text(chat_id, msg_id, txt, reply_markup={"inline_keyboard": [[{"text": "❌ Batal", "callback_data": "act:sb_menu"}]]}, parse_mode="HTML")
     elif data == "act:sb_new_manual":
         PENDING_ACTION[chat_id] = "sb_new_manual"
-        edit_text(
-            chat_id,
-            msg_id,
-            "✍️ <b>Buat Storyboard Manual</b>\n\n"
-            "Kirim teks dengan baris pertama sebagai <b>Judul</b>, lalu baris berikutnya berisi episode-episode Anda:\n"
-            "<code>Petualangan Kucing\n1. Kucing menemukan peta harta di loteng\n2. Kucing menyeberangi jembatan gantung\n3. Kucing membuka peti emas di gua</code>",
-            reply_markup={"inline_keyboard": [[{"text": "❌ Batal", "callback_data": "act:sb_menu"}]]},
-            parse_mode="HTML",
-        )
+        txt, markup = _sb_manual_panel_content(chat_id)
+        edit_text(chat_id, msg_id, txt, reply_markup=markup, parse_mode="HTML")
     elif data.startswith("sb_view:"):
         sb_id = data.split(":", 1)[1]
         handle_sb_view(chat_id, sb_id, edit_msg_id=msg_id)
@@ -3581,6 +4298,72 @@ def _dispatch_callback(chat_id: int, msg_id: int | None, data: str):
     elif data.startswith("sb_auto:"):
         sb_id = data.split(":", 1)[1]
         _handle_sb_auto_render(chat_id, sb_id)
+    elif data.startswith("sb_autofrom:"):
+        _, sb_id, ep_s = data.split(":", 2)
+        _handle_sb_auto_render(chat_id, sb_id, start_ep=int(ep_s))
+    elif data.startswith("sb_aifix:"):
+        _, sb_id, ep_s = data.split(":", 2)
+        ep_num = int(ep_s)
+        if _can_access_owned(storyboard.get_storyboard(sb_id), chat_id):
+            edit_text(chat_id, msg_id, f"✨ AI sedang memperhalus prompt Episode {ep_num}...")
+            if _soften_sb_episode_prompt(sb_id, ep_num):
+                _render_one_sb_episode(chat_id, sb_id, ep_num)
+            else:
+                edit_text(chat_id, msg_id, f"❌ Gagal memperhalus prompt Episode {ep_num}.", reply_markup={"inline_keyboard": [[{"text": "📖 Buka Storyboard", "callback_data": f"sb_view:{sb_id}"}]]})
+    elif data.startswith("sb_skipfail:"):
+        sb_id = data.split(":", 1)[1]
+        sb = storyboard.get_storyboard(sb_id)
+        if sb and _can_access_owned(sb, chat_id):
+            sb["skip_on_fail"] = not bool(sb.get("skip_on_fail"))
+            storyboard.save_storyboard(sb)
+        handle_sb_view(chat_id, sb_id, edit_msg_id=msg_id)
+    elif data.startswith("sb_meta_menu:"):
+        sb_id = data.split(":", 1)[1]
+        if _can_access_owned(storyboard.get_storyboard(sb_id), chat_id):
+            txt, markup = _sb_meta_panel(chat_id, sb_id)
+            edit_text(chat_id, msg_id, txt, reply_markup=markup, parse_mode="HTML")
+    elif data.startswith("sb_m_style:"):
+        sb_id = data.split(":", 1)[1]
+        sb = storyboard.get_storyboard(sb_id)
+        if sb and _can_access_owned(sb, chat_id):
+            cur = sb.get("video_style") or ""
+            sb["video_style"] = _SB_VIDEO_STYLES[
+                (_SB_VIDEO_STYLES.index(cur) + 1) % len(_SB_VIDEO_STYLES)
+                if cur in _SB_VIDEO_STYLES else 1
+            ]
+            storyboard.save_storyboard(sb)
+            txt, markup = _sb_meta_panel(chat_id, sb_id)
+            edit_text(chat_id, msg_id, txt, reply_markup=markup, parse_mode="HTML")
+    elif data.startswith("sb_m_genre:"):
+        sb_id = data.split(":", 1)[1]
+        sb = storyboard.get_storyboard(sb_id)
+        if sb and _can_access_owned(sb, chat_id):
+            cur = sb.get("genre") or ""
+            sb["genre"] = _SB_GENRES[
+                (_SB_GENRES.index(cur) + 1) % len(_SB_GENRES)
+                if cur in _SB_GENRES else 1
+            ]
+            storyboard.save_storyboard(sb)
+            txt, markup = _sb_meta_panel(chat_id, sb_id)
+            edit_text(chat_id, msg_id, txt, reply_markup=markup, parse_mode="HTML")
+    elif data.startswith("sb_m_vs:"):
+        _, sb_id, vkey = data.split(":", 2)
+        sb = storyboard.get_storyboard(sb_id)
+        if sb and _can_access_owned(sb, chat_id):
+            sb["visual_style"] = vkey
+            if vkey and vkey in _VIDEO_STYLE_MAP:
+                sb["style"] = _VIDEO_STYLE_MAP[vkey][1]
+            storyboard.save_storyboard(sb)
+            txt, markup = _sb_meta_panel(chat_id, sb_id)
+            edit_text(chat_id, msg_id, txt, reply_markup=markup, parse_mode="HTML")
+    elif data.startswith("sb_unpin:"):
+        sb_id = data.split(":", 1)[1]
+        sb = storyboard.get_storyboard(sb_id)
+        if sb and _can_access_owned(sb, chat_id):
+            sb.pop("pinned_account_id", None)
+            storyboard.save_storyboard(sb)
+            txt, markup = _sb_meta_panel(chat_id, sb_id)
+            edit_text(chat_id, msg_id, txt, reply_markup=markup, parse_mode="HTML")
     elif data.startswith("sb_audit:"):
         sb_id = data.split(":", 1)[1]
         _handle_pro_audit(chat_id, "sb", sb_id)
@@ -3591,20 +4374,38 @@ def _dispatch_callback(chat_id: int, msg_id: int | None, data: str):
         sb_id = data.split(":", 1)[1]
         _handle_sb_merge(chat_id, sb_id, force=False)
     elif data.startswith("sb_eps:"):
-        sb_id = data.split(":", 1)[1]
+        parts = data.split(":")
+        sb_id = parts[1]
+        page = int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else 0
         sb = storyboard.get_storyboard(sb_id)
         if not sb or not _can_access_owned(sb, chat_id):
             handle_sb_menu(chat_id, edit_msg_id=msg_id)
             return
+        eps = sb.get("episodes") or []
+        per_page = 8
+        chunk = eps[page * per_page : (page + 1) * per_page]
         rows = []
-        for e in (sb.get("episodes") or [])[:10]:
+        for e in chunk:
             icon = "✅" if e.get("status") == "done" else "⏳"
             rows.append([
                 {"text": f"🎬 {icon} Ep {e['num']}", "callback_data": f"sb_render:{sb_id}:{e['num']}"},
                 {"text": f"✏️ Edit Ep {e['num']}", "callback_data": f"sb_editep:{sb_id}:{e['num']}"},
             ])
+        nav = []
+        if page > 0:
+            nav.append({"text": "⬅️ Sebelumnya", "callback_data": f"sb_eps:{sb_id}:{page - 1}"})
+        if (page + 1) * per_page < len(eps):
+            nav.append({"text": "Berikutnya ➡️", "callback_data": f"sb_eps:{sb_id}:{page + 1}"})
+        if nav:
+            rows.append(nav)
         rows.append([{"text": "⬅️ Kembali", "callback_data": f"sb_view:{sb_id}"}])
-        edit_text(chat_id, msg_id, f"📋 <b>Pilih atau Edit Episode — {sb.get('title')}</b>", reply_markup={"inline_keyboard": rows}, parse_mode="HTML")
+        edit_text(
+            chat_id,
+            msg_id,
+            f"📋 <b>Pilih atau Edit Episode — {html.escape(str(sb.get('title') or ''))}</b> (Hal {page + 1}, total {len(eps)} Ep)",
+            reply_markup={"inline_keyboard": rows},
+            parse_mode="HTML",
+        )
     elif data.startswith("sb_editep:"):
         _, sb_id, ep_s = data.split(":", 2)
         sb = storyboard.get_storyboard(sb_id)
@@ -3701,6 +4502,30 @@ def _dispatch_callback(chat_id: int, msg_id: int | None, data: str):
     elif data.startswith("nar_auto:"):
         proj_id = data.split(":", 1)[1]
         _handle_nar_auto_render(chat_id, proj_id)
+    elif data.startswith("nar_autofrom:"):
+        _, proj_id, seg_s = data.split(":", 2)
+        _handle_nar_auto_render(chat_id, proj_id, start_seg=int(seg_s))
+    elif data.startswith("nar_sub:"):
+        proj_id = data.split(":", 1)[1]
+        proj = narration_studio.get_project(proj_id)
+        if proj and _can_access_owned(proj, chat_id):
+            proj["burn_subtitles"] = not bool(proj.get("burn_subtitles"))
+            narration_studio.save_project(proj)
+        handle_nar_view(chat_id, proj_id, edit_msg_id=msg_id)
+    elif data.startswith("nar_skipfail:"):
+        proj_id = data.split(":", 1)[1]
+        proj = narration_studio.get_project(proj_id)
+        if proj and _can_access_owned(proj, chat_id):
+            proj["skip_on_fail"] = not bool(proj.get("skip_on_fail"))
+            narration_studio.save_project(proj)
+        handle_nar_view(chat_id, proj_id, edit_msg_id=msg_id)
+    elif data.startswith("nar_unpin:"):
+        proj_id = data.split(":", 1)[1]
+        proj = narration_studio.get_project(proj_id)
+        if proj and _can_access_owned(proj, chat_id):
+            proj.pop("pinned_account_id", None)
+            narration_studio.save_project(proj)
+        handle_nar_view(chat_id, proj_id, edit_msg_id=msg_id)
     elif data.startswith("nar_mtrans:"):
         proj_id = data.split(":", 1)[1]
         proj = narration_studio.get_project(proj_id)
@@ -3854,7 +4679,6 @@ def _dispatch_callback(chat_id: int, msg_id: int | None, data: str):
             msg_id,
             "❓ <b>Panduan Singkat</b>\n\n"
             "• <b>Buat Email + Login</b>: Klik <i>Buat Email Baru</i> lalu klik <i>Login Pakai Email</i> — OTP dari <code>mail.xzm.web.id</code> diambil otomatis.\n"
-            "• <b>Cek Inbox</b> (admin): Klik <i>📥 Cek Inbox Email</i> atau ketik <code>/inbox nama@xzm.web.id</code> untuk melihat email masuk &amp; kodenya.\n"
             "• <b>Chat</b>: Langsung ketik pesan atau kirim foto dengan caption.\n"
             "• <b>Gambar / Video</b>: Klik tombol atau ketik <code>/img ...</code> & <code>/video ...</code>.",
             reply_markup=_back_menu_markup(),
@@ -3916,12 +4740,11 @@ def _dispatch_callback(chat_id: int, msg_id: int | None, data: str):
             edit_text(chat_id, msg_id, f"❌ Gagal menghapus semua akun: {exc}", reply_markup=_back_menu_markup())
     elif data == "del_acc_region":
         try:
-            ar = requests.get(f"{API_BASE}/admin/accounts", headers=_auth_headers(), timeout=15)
-            ar.raise_for_status()
-            targets = [a for a in (ar.json().get("accounts") or []) if _is_region_restricted_account(a)]
+            targets = _get_region_restricted_accounts(chat_id, include_all_for_admin=True)
+            del_hdrs = _global_admin_headers() if _is_admin_ctx(chat_id) else _auth_headers()
             deleted = 0
             for a in targets:
-                dr = requests.delete(f"{API_BASE}/admin/accounts/{a['id']}", headers=_auth_headers(), timeout=15)
+                dr = requests.delete(f"{API_BASE}/admin/accounts/{a['id']}", headers=del_hdrs, timeout=15)
                 if dr.ok:
                     deleted += 1
             edit_text(
@@ -3937,6 +4760,54 @@ def _dispatch_callback(chat_id: int, msg_id: int | None, data: str):
             )
         except Exception as exc:
             edit_text(chat_id, msg_id, f"❌ Gagal menghapus akun region terbatas: {exc}", reply_markup=_back_menu_markup())
+    elif data == "clr_acc_region":
+        try:
+            targets = _get_region_restricted_accounts(chat_id, include_all_for_admin=True)
+            hdrs = _global_admin_headers() if _is_admin_ctx(chat_id) else _auth_headers()
+            cleared = 0
+            for a in targets:
+                cr = requests.post(f"{API_BASE}/admin/accounts/{a['id']}/clear-region-blocked", headers=hdrs, timeout=15)
+                if cr.ok:
+                    cleared += 1
+            edit_text(
+                chat_id,
+                msg_id,
+                f"🛡 Flag blokir region dibersihkan pada <b>{cleared} akun</b>. Akun siap dipakai kembali di pool video.",
+                reply_markup={
+                    "inline_keyboard": [
+                        [{"text": "👥 Daftar Akun", "callback_data": "act:accounts"}, {"text": "🏠 Menu Utama", "callback_data": "act:menu"}]
+                    ]
+                },
+                parse_mode="HTML",
+            )
+        except Exception as exc:
+            edit_text(chat_id, msg_id, f"❌ Gagal membersihkan flag region: {exc}", reply_markup=_back_menu_markup())
+    elif data.startswith("clr_reg:"):
+        aid = data.split(":", 1)[1].strip()
+        try:
+            hdrs = _global_admin_headers() if _is_admin_ctx(chat_id) else _auth_headers()
+            cr = requests.post(f"{API_BASE}/admin/accounts/{aid}/clear-region-blocked", headers=hdrs, timeout=15)
+            cr.raise_for_status()
+            handle_accounts(chat_id, edit_msg_id=msg_id)
+        except Exception as exc:
+            edit_text(chat_id, msg_id, f"❌ Gagal membersihkan flag akun <code>{aid}</code>: {exc}", reply_markup=_back_menu_markup(), parse_mode="HTML")
+    elif data == "act:accounts_check_all":
+        if not _is_admin_ctx(chat_id):
+            return
+        edit_text(chat_id, msg_id, "🩺 Sedang mengecek kesehatan seluruh akun muse.ai...")
+        summary = _run_account_health_check(force_notify=False)
+        edit_text(
+            chat_id,
+            msg_id,
+            summary,
+            reply_markup={"inline_keyboard": [[{"text": "👥 Daftar Akun", "callback_data": "act:accounts"}, {"text": "🏠 Menu Utama", "callback_data": "act:menu"}]]},
+            parse_mode="HTML",
+        )
+    elif data == "act:health_auto_toggle":
+        if not _is_admin_ctx(chat_id):
+            return
+        _save_env_var("MUSE2API_AUTO_HEALTH_CHECK", "0" if _health_check_enabled() else "1")
+        handle_accounts(chat_id, edit_msg_id=msg_id)
 
 
 def process_update(upd: dict):
@@ -3981,6 +4852,28 @@ def _dispatch_message(msg: dict, chat_id: int, user_id: int | None, msg_id: int 
         _handle_ovpn_document(chat_id, msg_id, doc, text)
         return
 
+    from_txt_doc = False
+    if doc and not audio_obj:
+        fn_low = (doc.get("file_name") or "").lower()
+        mime_low = (doc.get("mime_type") or "").lower()
+        if fn_low.endswith((".txt", ".md")) or mime_low.startswith("text/"):
+            if int(doc.get("file_size") or 0) > 1024 * 1024:
+                send_text(chat_id, "❌ Ukuran file teks terlalu besar (maksimal 1 MB).", reply_to=msg_id)
+                return
+            try:
+                _, raw_txt_bytes = _download_tg_file_bytes(doc["file_id"])
+                try:
+                    doc_text = raw_txt_bytes.decode("utf-8-sig")
+                except UnicodeDecodeError:
+                    doc_text = raw_txt_bytes.decode("latin-1", errors="replace")
+                doc_text = doc_text.strip()
+                if doc_text:
+                    text = f"{text}\n{doc_text}".strip() if text else doc_text
+                    from_txt_doc = True
+            except Exception as exc:
+                send_text(chat_id, f"❌ Gagal membaca file teks dari Telegram: {exc}", reply_to=msg_id)
+                return
+
     # Shortcut dari tombol Reply Keyboard bawah
     if text in ("🏠 Menu", "Menu"):
         send_main_menu(chat_id, msg_id=msg_id)
@@ -4014,12 +4907,36 @@ def _dispatch_message(msg: dict, chat_id: int, user_id: int | None, msg_id: int 
         return
 
     image_url = None
+    image_urls: list[str] = []
     if photos:
         try:
             image_url = _download_tg_photo_data_url(photos[-1]["file_id"])
+            image_urls = [image_url]
         except Exception as exc:
             send_text(chat_id, f"❌ Gagal mengunduh foto dari Telegram: {exc}", reply_to=msg_id)
             return
+        mg_id = msg.get("media_group_id")
+        if mg_id:
+            key = f"{chat_id}:{mg_id}"
+            with _STATE_LOCK:
+                grp = _MEDIA_GROUPS.setdefault(key, {"urls": [], "caption": "", "seq": 0, "msg_id": msg_id})
+                if image_url not in grp["urls"] and len(grp["urls"]) < MAX_REF_PHOTOS:
+                    grp["urls"].append(image_url)
+                if text and not grp["caption"]:
+                    grp["caption"] = text
+                grp["seq"] += 1
+                my_seq = grp["seq"]
+            time.sleep(1.2)
+            with _STATE_LOCK:
+                grp = _MEDIA_GROUPS.get(key)
+                if not grp or grp["seq"] != my_seq:
+                    return
+                _MEDIA_GROUPS.pop(key, None)
+                image_urls = list(grp["urls"])[:MAX_REF_PHOTOS]
+                image_url = image_urls[0] if image_urls else image_url
+                if not text and grp["caption"]:
+                    text = grp["caption"]
+                msg_id = grp.get("msg_id") or msg_id
 
     if text.startswith("/"):
         PENDING_ACTION.pop(chat_id, None)
@@ -4046,16 +4963,14 @@ def _dispatch_message(msg: dict, chat_id: int, user_id: int | None, msg_id: int 
         elif cmd == "/newmail":
             handle_newmail(chat_id, msg_id=msg_id, arg=arg)
         elif cmd == "/inbox":
-            if arg.strip():
-                handle_inbox(chat_id, arg.strip(), msg_id=msg_id)
-            else:
-                handle_inbox_prompt(chat_id)
+            addr = arg.strip() or _get_recent_email(chat_id, 0) or ""
+            _handle_mail_inbox(chat_id, addr, msg_id=msg_id, idx=0)
         elif cmd == "/login":
             handle_login(chat_id, msg_id, arg)
         elif cmd == "/img":
-            handle_image(chat_id, msg_id, arg, image_data_url=image_url)
+            handle_image(chat_id, msg_id, arg, image_data_url=image_url, image_data_urls=image_urls)
         elif cmd == "/video":
-            handle_video(chat_id, msg_id, arg, image_data_url=image_url)
+            handle_video(chat_id, msg_id, arg, image_data_url=image_url, image_data_urls=image_urls)
         elif cmd in ("/storyboard", "/serial"):
             handle_sb_menu(chat_id, msg_id=msg_id)
         elif cmd in ("/narasi", "/narration"):
@@ -4081,6 +4996,9 @@ def _dispatch_message(msg: dict, chat_id: int, user_id: int | None, msg_id: int 
 
     # Cek apakah user sedang dalam mode input tombol (login / img / video)
     pending = PENDING_ACTION.pop(chat_id, None)
+    if not pending and from_txt_doc and text and not image_url:
+        if any(storyboard._EP_HEADER_RE.match(ln.strip()) for ln in text.splitlines()) or len(re.findall(r"(?m)^(?:ep(?:isode)?\s*\d+|\d+[.)\-:])", text, re.I)) >= 2:
+            pending = "sb_new_manual"
     if pending == "bill_add_manual" and text:
         if not _is_admin_ctx(chat_id):
             return
@@ -4123,35 +5041,75 @@ def _dispatch_message(msg: dict, chat_id: int, user_id: int | None, msg_id: int 
     if pending == "login" and text:
         handle_login(chat_id, msg_id, text)
         return
-    if pending == "inbox" and text:
-        emails = _extract_emails(text)
-        handle_inbox(chat_id, emails[0] if emails else text, msg_id=msg_id)
+    if pending == "img" and (text or image_urls):
+        handle_image(chat_id, msg_id, text, image_data_url=image_url, image_data_urls=image_urls)
         return
-    if pending == "img" and (text or image_url):
-        handle_image(chat_id, msg_id, text, image_data_url=image_url)
+    if pending == "video" and (text or image_urls):
+        handle_video(chat_id, msg_id, text, image_data_url=image_url, image_data_urls=image_urls)
         return
-    if pending == "video" and (text or image_url):
-        handle_video(chat_id, msg_id, text, image_data_url=image_url)
-        return
-    if pending == "sb_new_ai" and (text or image_url):
+    if pending in ("refbuf_video", "refbuf_img"):
+        is_vid = pending == "refbuf_video"
+        if image_urls and not text:
+            for u in image_urls:
+                cnt = _add_ref_photo(chat_id, u)
+            PENDING_ACTION[chat_id] = pending
+            cnt = len(_get_ref_photos(chat_id))
+            send_text(
+                chat_id,
+                f"🖼 Foto referensi disimpan (<b>{cnt}/{MAX_REF_PHOTOS}</b>).\n"
+                "Kirim foto lagi (maks 5) atau langsung ketik <b>prompt teks</b> untuk mulai membuat:",
+                reply_to=msg_id,
+                reply_markup={"inline_keyboard": [[{"text": "🗑 Reset Foto", "callback_data": f"act:refbuf_clr:{'video' if is_vid else 'img'}"}, {"text": "❌ Batal", "callback_data": "act:cancel"}]]},
+                parse_mode="HTML",
+            )
+            return
+        if text or image_urls:
+            if is_vid:
+                handle_video(chat_id, msg_id, text, image_data_url=image_url, image_data_urls=image_urls)
+            else:
+                handle_image(chat_id, msg_id, text, image_data_url=image_url, image_data_urls=image_urls)
+            return
+    if pending in ("sb_new_ai", "sb_txt_ai") and (text or image_url):
         if not text:
-            send_text(chat_id, "❌ Tuliskan premis/ide cerita serialnya (boleh sambil kirim foto karakter).", reply_to=msg_id)
+            send_text(chat_id, "❌ Tuliskan premis/ide cerita serialnya atau kirim file .txt (boleh sambil kirim foto karakter).", reply_to=msg_id)
             return
         o = _sb_opts_for(chat_id)
-        st_id = send_text(chat_id, f"✨ Sedang menyusun storyboard {o['num_episodes']} episode dengan Muse AI...", reply_to=msg_id)
+        use_txt_ai = (pending == "sb_txt_ai") or from_txt_doc
+        st_id = send_text(
+            chat_id,
+            "📄 Sedang menganalisa naskah & menyusun storyboard dengan Muse AI..."
+            if use_txt_ai
+            else f"✨ Sedang menyusun storyboard {o['num_episodes']} episode dengan Muse AI...",
+            reply_to=msg_id,
+        )
         try:
-            sb = storyboard.generate_storyboard_via_muse(
-                API_BASE,
-                _auth_headers(),
-                premise=text,
-                num_episodes=o["num_episodes"],
-                duration=o["duration"],
-                aspect_ratio=o["aspect_ratio"],
-                video_style=o.get("video_style") or "",
-                genre=o.get("genre") or "",
-                timeout=CFG.chat_timeout + 30,
-                owner_id=_sid(chat_id),
-            )
+            if use_txt_ai:
+                sb = storyboard.analyze_txt_storyboard(
+                    API_BASE,
+                    _auth_headers(),
+                    text=text,
+                    duration=o["duration"],
+                    aspect_ratio=o["aspect_ratio"],
+                    timeout=CFG.chat_timeout + 60,
+                    owner_id=_sid(chat_id),
+                    visual_style=o.get("visual_style", ""),
+                    video_style=o.get("video_style") or "",
+                    genre=o.get("genre") or "",
+                )
+            else:
+                sb = storyboard.generate_storyboard_via_muse(
+                    API_BASE,
+                    _auth_headers(),
+                    premise=text,
+                    num_episodes=o["num_episodes"],
+                    duration=o["duration"],
+                    aspect_ratio=o["aspect_ratio"],
+                    timeout=CFG.chat_timeout + 30,
+                    owner_id=_sid(chat_id),
+                    visual_style=o.get("visual_style", ""),
+                    video_style=o.get("video_style") or "",
+                    genre=o.get("genre") or "",
+                )
             if image_url and "," in image_url:
                 raw_b64 = image_url.split(",", 1)[1]
                 storyboard.add_ref_image(sb["id"], base64.b64decode(raw_b64), ".jpg")
@@ -4160,17 +5118,18 @@ def _dispatch_message(msg: dict, chat_id: int, user_id: int | None, msg_id: int 
             edit_text(chat_id, st_id, f"❌ Gagal membuat storyboard: {exc}", reply_markup=_back_menu_markup())
         return
     if pending == "sb_new_manual" and text:
-        lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
-        title = lines[0] if len(lines) > 1 else "Serial Saya"
-        body = "\n".join(lines[1:]) if len(lines) > 1 else text
         o = _sb_opts_for(chat_id)
+        vstyle = o.get("visual_style", "")
+        chosen_style = _VIDEO_STYLE_MAP.get(vstyle, ("", "", ""))[1]
         try:
             sb = storyboard.create_manual_storyboard(
-                title=title,
-                episodes_text=body,
+                title="",
+                episodes_text=text,
                 duration=o["duration"],
                 aspect_ratio=o["aspect_ratio"],
+                style=chosen_style,
                 owner_id=_sid(chat_id),
+                visual_style=vstyle,
             )
             handle_sb_view(chat_id, sb["id"], msg_id=msg_id)
         except Exception as exc:
@@ -4195,40 +5154,23 @@ def _dispatch_message(msg: dict, chat_id: int, user_id: int | None, msg_id: int 
             for ln in text.splitlines():
                 if ln.lower().startswith("gaya:"):
                     sb["style"] = ln.split(":", 1)[1].strip()
+                    sb["visual_style"] = storyboard.detect_visual_style_key(sb["style"])
                 elif ln.lower().startswith("karakter:"):
                     sb["characters"] = ln.split(":", 1)[1].strip()
             storyboard.save_storyboard(sb)
         handle_sb_view(chat_id, sb_id, msg_id=msg_id)
         return
-    if pending and pending.startswith("sb_ref:") and image_url:
+    if pending and pending.startswith("sb_ref:") and image_urls:
         sb_id = pending.split(":", 1)[1]
         if _can_access_owned(storyboard.get_storyboard(sb_id), chat_id):
-            raw_b64 = image_url.split(",", 1)[1] if "," in image_url else image_url
-            storyboard.add_ref_image(sb_id, base64.b64decode(raw_b64), ".jpg")
+            for u in image_urls:
+                raw_b64 = u.split(",", 1)[1] if "," in u else u
+                storyboard.add_ref_image(sb_id, base64.b64decode(raw_b64), ".jpg")
         handle_sb_view(chat_id, sb_id, msg_id=msg_id)
         return
     if pending == "nar_new":
         if audio_obj:
-            fsize = int(audio_obj.get("file_size") or 0)
-            if fsize > 20 * 1024 * 1024:
-                send_text(
-                    chat_id,
-                    "⚠️ Ukuran audio melebihi batas download Bot Telegram (20 MB).\n"
-                    "Silakan kirim versi <code>.mp3/.m4a</code> (< 20 MB) atau kirimkan <b>path file lokal Linux</b>-nya.",
-                    reply_to=msg_id,
-                    parse_mode="HTML",
-                )
-                return
-            try:
-                fpath, raw_audio = _download_tg_file_bytes(audio_obj["file_id"])
-                ext = os.path.splitext(audio_obj.get("file_name") or fpath)[1] or ".ogg"
-                narration_studio.ensure_dirs()
-                saved_audio = os.path.join(narration_studio.NAR_AUDIO_DIR, f"audio_{int(time.time())}{ext}")
-                with open(saved_audio, "wb") as af:
-                    af.write(raw_audio)
-                _start_nar_from_audio_path(chat_id, msg_id, saved_audio, text)
-            except Exception as exc:
-                send_text(chat_id, f"❌ Gagal mengunduh audio dari Telegram: {exc}", reply_to=msg_id)
+            _process_nar_audio_obj(chat_id, msg_id, audio_obj, text)
             return
         if text:
             lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
@@ -4269,11 +5211,12 @@ def _dispatch_message(msg: dict, chat_id: int, user_id: int | None, msg_id: int 
             narration_studio.insert_story_after(proj_id, int(after_s), title="Sisipan Kisah", prompt=prompt_txt, duration=dur)
         handle_nar_view(chat_id, proj_id, msg_id=msg_id)
         return
-    if pending and pending.startswith("nar_ref:") and image_url:
+    if pending and pending.startswith("nar_ref:") and image_urls:
         proj_id = pending.split(":", 1)[1]
         if _can_access_owned(narration_studio.get_project(proj_id), chat_id):
-            raw_b64 = image_url.split(",", 1)[1] if "," in image_url else image_url
-            narration_studio.add_ref_image(proj_id, base64.b64decode(raw_b64), ".jpg")
+            for u in image_urls:
+                raw_b64 = u.split(",", 1)[1] if "," in u else u
+                narration_studio.add_ref_image(proj_id, base64.b64decode(raw_b64), ".jpg")
         handle_nar_view(chat_id, proj_id, msg_id=msg_id)
         return
     if pending == "gdrive_client" and text:
@@ -4350,8 +5293,100 @@ def _dispatch_message(msg: dict, chat_id: int, user_id: int | None, msg_id: int 
         )
         return
 
-    if text or image_url:
-        handle_chat(chat_id, msg_id, text, image_data_url=image_url)
+    if pending in ("chatphoto_video", "chatphoto_img") and text:
+        with _STATE_LOCK:
+            saved = PENDING_CHAT_PHOTO.pop(chat_id, None)
+        if not saved:
+            send_text(chat_id, "⚠️ Gambar sebelumnya sudah kedaluwarsa. Kirim ulang gambarnya.", reply_to=msg_id)
+            return
+        saved_urls = saved.get("image_urls") or ([saved["image_url"]] if saved.get("image_url") else [])
+        if pending == "chatphoto_video":
+            handle_video(chat_id, msg_id, text, image_data_urls=saved_urls)
+        else:
+            handle_image(chat_id, msg_id, text, image_data_urls=saved_urls)
+        return
+
+    if image_urls:
+        with _STATE_LOCK:
+            PENDING_CHAT_PHOTO[chat_id] = {
+                "image_url": image_url,
+                "image_urls": image_urls,
+                "caption": text,
+                "msg_id": msg_id,
+                "ts": time.time(),
+            }
+        cap_line = f"\n• Keterangan: <i>{html.escape(text[:120])}</i>" if text else ""
+        cnt_lbl = f" ({len(image_urls)} foto)" if len(image_urls) > 1 else ""
+        send_text(
+            chat_id,
+            f"🖼 <b>Gambar{cnt_lbl} diterima!</b>{cap_line}\n\nMau diapakan gambar ini?",
+            reply_to=msg_id,
+            reply_markup={
+                "inline_keyboard": [
+                    [
+                        {"text": "🎬 Jadikan Video", "callback_data": "chatphoto:video"},
+                        {"text": "🎨 Edit Gambar", "callback_data": "chatphoto:img"},
+                    ],
+                    [
+                        {"text": "➕ Tambah Foto Lagi", "callback_data": "chatphoto:add_more"},
+                        {"text": "💬 Tanya AI", "callback_data": "chatphoto:chat"},
+                    ],
+                    [{"text": "❌ Batal", "callback_data": "chatphoto:cancel"}],
+                ]
+            },
+            parse_mode="HTML",
+        )
+        return
+
+    if audio_obj:
+        with _STATE_LOCK:
+            PENDING_CHAT_AUDIO[chat_id] = {"audio_obj": audio_obj, "caption": text, "msg_id": msg_id, "ts": time.time()}
+        send_text(
+            chat_id,
+            "🎙 <b>File audio diterima!</b>\n\nIngin menjadikannya video narasi dengan visual otomatis (Studio Narasi)?",
+            reply_to=msg_id,
+            reply_markup={
+                "inline_keyboard": [
+                    [{"text": "🎙 Buat Video Narasi", "callback_data": "chataudio:nar"}],
+                    [{"text": "❌ Batal", "callback_data": "chataudio:cancel"}],
+                ]
+            },
+            parse_mode="HTML",
+        )
+        return
+
+    if text:
+        intent = _detect_chat_intent(text)
+        if intent:
+            kind, arg_txt = intent
+            if kind == "video":
+                handle_video(chat_id, msg_id, arg_txt)
+                return
+            if kind == "img":
+                handle_image(chat_id, msg_id, arg_txt)
+                return
+            if kind == "menu":
+                send_main_menu(chat_id, msg_id=msg_id)
+                return
+            if kind == "status":
+                handle_status(chat_id, msg_id=msg_id)
+                return
+            if kind == "ip":
+                handle_ip(chat_id, msg_id=msg_id)
+                return
+            if kind == "accounts":
+                handle_accounts(chat_id, msg_id=msg_id)
+                return
+            if kind == "stop":
+                handle_stop_menu(chat_id, msg_id=msg_id, quick_stop=True)
+                return
+            if kind == "narasi":
+                handle_nar_menu(chat_id, msg_id=msg_id)
+                return
+            if kind == "storyboard":
+                handle_sb_menu(chat_id, msg_id=msg_id)
+                return
+        handle_chat(chat_id, msg_id, text, image_data_url=None)
 
 
 def _register_bot_commands():
@@ -4362,7 +5397,7 @@ def _register_bot_commands():
                 "commands": [
                     {"command": "menu", "description": "Buka panel tombol utama"},
                     {"command": "newmail", "description": "Buat email @xzm.web.id baru"},
-                    {"command": "inbox", "description": "Cek inbox email @xzm.web.id (admin)"},
+                    {"command": "inbox", "description": "Cek inbox email OTP terakhir"},
                     {"command": "login", "description": "Login otomatis muse.ai (OTP otomatis)"},
                     {"command": "accounts", "description": "Lihat daftar akun muse2api"},
                     {"command": "img", "description": "Buat gambar (Muse Image 2)"},
@@ -4386,6 +5421,24 @@ def _register_bot_commands():
         pass
 
 
+def _on_vpn_auto_reconnected(profile_name: str, detail: str):
+    admin_id = bot_access.get_admin_id()
+    if not admin_id:
+        return
+    ip_info = _get_ip_info()
+    loc = f" ({ip_info['location']})" if ip_info.get("location") else ""
+    try:
+        send_text(
+            admin_id,
+            f"🛡 <b>VPN Auto-Reconnect Aktif</b>\n\n"
+            f"• {html.escape(detail)}\n"
+            f"• IP Publik sekarang: <code>{ip_info.get('public_ip')}</code>{html.escape(loc)}",
+            parse_mode="HTML",
+        )
+    except Exception:
+        pass
+
+
 def main():
     if not BOT_TOKEN:
         print("[!] TELEGRAM_BOT_TOKEN belum diisi di .env", file=sys.stderr)
@@ -4394,6 +5447,9 @@ def main():
     me = tg_call("getMe")
     username = (me.get("result") or {}).get("username", "unknown")
     _register_bot_commands()
+    vpn_ovpn.start_watchdog(notify_cb=_on_vpn_auto_reconnected, check_interval=20)
+    _start_health_scheduler()
+    threading.Thread(target=_recover_interrupted_jobs, daemon=True, name="muse-job-recover").start()
     print(f"[*] Telegram bot @{username} berjalan dengan menu tombol (API: {API_BASE})", flush=True)
 
     offset = 0

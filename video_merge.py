@@ -175,7 +175,18 @@ def _xfade_batch(
 ):
     """Gabungkan 2..6 klip seragam dengan transisi xfade visual + acrossfade audio."""
     if len(clip_paths) == 1:
-        shutil.copy2(clip_paths[0], out_path)
+        if as_mpegts and not clip_paths[0].lower().endswith(".ts"):
+            r1 = subprocess.run(
+                [
+                    "ffmpeg", "-y", "-i", clip_paths[0],
+                    "-c", "copy", "-bsf:v", "h264_mp4toannexb", "-f", "mpegts", out_path,
+                ],
+                capture_output=True, text=True, timeout=timeout, check=False,
+            )
+            if r1.returncode != 0 or not os.path.isfile(out_path) or os.path.getsize(out_path) == 0:
+                raise RuntimeError(f"Gagal mengonversi klip tunggal ke mpegts: {(r1.stderr or '')[-300:]}")
+        else:
+            shutil.copy2(clip_paths[0], out_path)
         return
 
     inputs: list[str] = []
@@ -383,12 +394,21 @@ def merge_clips_uniform(
             if len(norm_files) <= 5:
                 _xfade_batch(norm_files, norm_durs, tmp_out, target_fps, crf=crf, as_mpegts=False)
             else:
-                # Gabung per batch maks 5 klip agar pemakaian RAM tetap rendah
-                batch_ts: list[str] = []
+                # Gabung per batch maks 5 klip agar pemakaian RAM tetap rendah;
+                # hindari batch sisa 1 klip agar tiap batch tetap mendapat transisi xfade.
                 batch_size = 5
+                slices: list[tuple[list[str], list[float]]] = []
                 for b_idx in range(0, len(norm_files), batch_size):
-                    sub_files = norm_files[b_idx : b_idx + batch_size]
-                    sub_durs = norm_durs[b_idx : b_idx + batch_size]
+                    slices.append((
+                        list(norm_files[b_idx : b_idx + batch_size]),
+                        list(norm_durs[b_idx : b_idx + batch_size]),
+                    ))
+                if len(slices) >= 2 and len(slices[-1][0]) == 1 and len(slices[-2][0]) >= 3:
+                    slices[-1][0].insert(0, slices[-2][0].pop())
+                    slices[-1][1].insert(0, slices[-2][1].pop())
+
+                batch_ts: list[str] = []
+                for b_idx, (sub_files, sub_durs) in enumerate(slices):
                     b_out = os.path.join(tmp_dir, f"batch_{b_idx:03d}.ts")
                     _xfade_batch(sub_files, sub_durs, b_out, target_fps, crf=crf, as_mpegts=True)
                     batch_ts.append(b_out)
@@ -426,6 +446,23 @@ def merge_clips_uniform(
             if r_cat.returncode != 0 or not os.path.isfile(tmp_out) or os.path.getsize(tmp_out) == 0:
                 raise RuntimeError(f"Gagal menggabungkan klip: {(r_cat.stderr or '')[-300:]}")
 
+        # Validasi hasil akhir sebelum menggantikan file lama.
+        pr_out = probe_streams(tmp_out)
+        if (
+            not pr_out.get("has_video")
+            or not pr_out.get("has_audio")
+            or (pr_out.get("format_dur") or 0) <= 0
+            or not os.path.isfile(tmp_out)
+            or os.path.getsize(tmp_out) == 0
+        ):
+            try:
+                os.remove(tmp_out)
+            except OSError:
+                pass
+            raise RuntimeError(
+                "Hasil gabungan tidak valid (stream video/audio tidak terbaca), "
+                "file lama tidak diganti. Silakan gabung ulang."
+            )
         os.replace(tmp_out, out_path)
         return len(norm_files)
     finally:

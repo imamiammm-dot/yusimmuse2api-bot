@@ -152,8 +152,8 @@ def probe_duration(media_path: str) -> float:
         return 0.0
 
 
-def transcribe_audio(audio_path: str, model_size: str = "base", language: str | None = None) -> tuple[list[dict], float]:
-    """Transkrip audio menjadi daftar segmen ber-timestamp memakai faster-whisper lokal (deteksi bahasa otomatis)."""
+def transcribe_audio(audio_path: str, model_size: str = "base", language: str = "id") -> tuple[list[dict], float]:
+    """Transkrip audio menjadi daftar segmen ber-timestamp memakai faster-whisper lokal."""
     import numpy as np
     from faster_whisper import WhisperModel
 
@@ -330,7 +330,6 @@ def create_project_from_audio(
     )
     sys_prompt = (
         "Kamu adalah sutradara film dokumenter & storytelling AI. "
-        "Gunakan Bahasa Indonesia sebagai bahasa utama, kecuali jika transkrip audio atau arahan pengguna memakai bahasa Inggris atau bahasa lainnya maka ikuti bahasa tersebut. "
         "Pengguna memiliki audio narasi cerita dan ingin video yang MENGEMBANGKAN cerita tersebut:\n"
         "1. Setiap blok narasi [i] WAJIB dibuatkan prompt visual ilustrasi yang sesuai ucapan narator.\n"
         "2. Pada blok tertentu di mana narator menyinggung suatu peristiwa, dialog, legenda, atau kisah menarik, "
@@ -521,8 +520,31 @@ def _file_to_data_url(path: str, mime: str) -> str:
         return f"data:{mime};base64," + base64.b64encode(f.read()).decode("ascii")
 
 
+def _extract_frame_data_url(video_path: str, at_sec: float = 1.0) -> str | None:
+    """Ambil 1 frame video sebagai referensi karakter otomatis antar segmen narasi."""
+    if not os.path.isfile(video_path) or not shutil.which("ffmpeg"):
+        return None
+    tmp_dir = tempfile.mkdtemp(prefix="nar_frame_")
+    out_jpg = os.path.join(tmp_dir, "frame.jpg")
+    try:
+        subprocess.run(
+            ["ffmpeg", "-y", "-ss", f"{at_sec:.2f}", "-i", video_path, "-frames:v", "1", "-q:v", "2", out_jpg],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=30,
+            check=False,
+        )
+        if os.path.isfile(out_jpg) and os.path.getsize(out_jpg) > 0:
+            return _file_to_data_url(out_jpg, "image/jpeg")
+    except Exception:
+        pass
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+    return None
+
+
 def build_segment_payload(proj: dict, seg_num: int) -> dict:
-    segs = proj.get("segments") or []
+    segs = sorted(proj.get("segments") or [], key=lambda x: x.get("num", 0))
     seg = next((s for s in segs if s.get("num") == seg_num), None)
     if not seg:
         raise ValueError(f"Segmen {seg_num} tidak ditemukan.")
@@ -547,6 +569,22 @@ def build_segment_payload(proj: dict, seg_num: int) -> dict:
             mime = "image/png" if ext == ".png" else ("image/webp" if ext == ".webp" else "image/jpeg")
             ref_imgs.append(_file_to_data_url(rp, mime))
 
+    auto_refs: list[str] = []
+    done_prev = [
+        s for s in segs
+        if s.get("num", 0) < seg_num and (s.get("mixed_video") or s.get("raw_filename"))
+    ]
+    for src_s in ([done_prev[0], prev_seg] if done_prev else []):
+        if not src_s:
+            continue
+        cand_path = src_s.get("mixed_video") or (
+            os.path.join(CFG.media_dir, src_s["raw_filename"]) if src_s.get("raw_filename") else ""
+        )
+        if cand_path and os.path.isfile(cand_path):
+            frame = _extract_frame_data_url(cand_path, 1.0)
+            if frame and frame not in auto_refs:
+                auto_refs.append(frame)
+
     if seg.get("kind") == "narration":
         parts.append(
             f"Ini adalah adegan ilustrasi pengiring narasi (suara narator asli akan dipasang terpisah; "
@@ -563,9 +601,18 @@ def build_segment_payload(proj: dict, seg_num: int) -> dict:
         "duration": dur,
         "aspect_ratio": proj.get("aspect_ratio") or "9:16",
     }
-    if ref_imgs:
-        payload["images"] = ref_imgs[:4]
-        parts.append("Pertahankan konsistensi karakter & visual sesuai @Image1")
+    imgs = (auto_refs + ref_imgs)[:4]
+    if imgs:
+        payload["images"] = imgs
+        if auto_refs:
+            parts.append(
+                "Gambar referensi adalah frame segmen sebelumnya dari proyek ini: "
+                "pertahankan persis wajah, pakaian, dan gaya visual seperti di @Image1"
+            )
+        else:
+            parts.append("Pertahankan konsistensi karakter & visual sesuai @Image1")
+    if proj.get("pinned_account_id"):
+        payload["preferred_account_id"] = proj["pinned_account_id"]
     payload["prompt"] = ". ".join(parts)
     return payload
 
@@ -754,6 +801,82 @@ def audit_project_clips(
     )
 
 
+def _fmt_srt_ts(sec: float) -> str:
+    ms = max(0, int(round(sec * 1000)))
+    h, rem = divmod(ms, 3600_000)
+    m, rem = divmod(rem, 60_000)
+    s, milli = divmod(rem, 1000)
+    return f"{h:02d}:{m:02d}:{s:02d},{milli:03d}"
+
+
+def _chunk_caption_words(text: str, max_words: int = 9) -> list[str]:
+    words = [w for w in (text or "").strip().split() if w]
+    if not words:
+        return []
+    return [" ".join(words[i : i + max_words]) for i in range(0, len(words), max_words)]
+
+
+def generate_srt_from_segments(proj: dict, trim_bounds: list[tuple[float, float] | None] | None = None) -> str:
+    """Bangun konten .srt dari transkrip segmen narasi selesai."""
+    segs = sorted(proj.get("segments") or [], key=lambda x: x.get("num", 0))
+    entries: list[str] = []
+    cursor = 0.0
+    idx = 0
+    done_idx = 0
+    for s in segs:
+        path = s.get("mixed_video") or ""
+        if not path or not os.path.isfile(path):
+            continue
+        dur = probe_duration(path) or float(s.get("duration") or 10.0)
+        if trim_bounds and done_idx < len(trim_bounds) and trim_bounds[done_idx]:
+            t0, t1 = trim_bounds[done_idx]
+            dur = max(0.5, float(t1) - float(t0))
+        done_idx += 1
+        txt = str(s.get("transcript") or "").strip()
+        if s.get("kind") == "narration" and txt and dur > 0.5:
+            chunks = _chunk_caption_words(txt, max_words=9)
+            step = dur / max(1, len(chunks))
+            for ci, ch in enumerate(chunks):
+                st = cursor + ci * step
+                en = min(cursor + dur - 0.05, cursor + (ci + 1) * step)
+                if en > st + 0.1:
+                    idx += 1
+                    entries.append(f"{idx}\n{_fmt_srt_ts(st)} --> {_fmt_srt_ts(en)}\n{ch}\n")
+        cursor += dur
+    return "\n".join(entries)
+
+
+def _burn_srt_subtitles(video_path: str, srt_content: str) -> None:
+    if not srt_content.strip() or not shutil.which("ffmpeg"):
+        return
+    tmp_dir = tempfile.mkdtemp(prefix="nar_sub_")
+    srt_path = os.path.join(tmp_dir, "subs.srt")
+    out_tmp = os.path.join(tmp_dir, "subbed.mp4")
+    try:
+        with open(srt_path, "w", encoding="utf-8") as f:
+            f.write(srt_content)
+        esc = srt_path.replace("\\", "\\\\").replace(":", "\\:").replace("'", "\\'")
+        style = "FontSize=18,PrimaryColour=&H00FFFFFF,OutlineColour=&H00000000,BorderStyle=1,Outline=2,Shadow=1,MarginV=36"
+        r = subprocess.run(
+            [
+                "ffmpeg", "-y", "-i", video_path,
+                "-vf", f"subtitles='{esc}':force_style='{style}'",
+                "-c:v", "libx264", "-preset", "veryfast", "-crf", "21",
+                "-c:a", "copy", "-movflags", "+faststart", out_tmp,
+            ],
+            capture_output=True,
+            text=True,
+            timeout=600,
+            check=False,
+        )
+        if r.returncode == 0 and os.path.isfile(out_tmp) and os.path.getsize(out_tmp) > 0:
+            pr = video_merge.probe_streams(out_tmp)
+            if pr.get("has_video") and pr.get("has_audio") and (pr.get("format_dur") or 0) > 0:
+                os.replace(out_tmp, video_path)
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
 def merge_project_ffmpeg(
     proj_id: str,
     transition_style: str | None = None,
@@ -783,6 +906,11 @@ def merge_project_ffmpeg(
         trim_bounds=trim_bounds,
         progress_cb=progress_cb,
     )
+    if proj.get("burn_subtitles"):
+        if progress_cb:
+            progress_cb("💬 Memasang subtitle narasi ke video...")
+        srt_text = generate_srt_from_segments(proj, trim_bounds=trim_bounds)
+        _burn_srt_subtitles(out_path, srt_text)
     os.makedirs(CFG.media_dir, exist_ok=True)
     media_name = f"narasi_{proj_id}.mp4"
     shutil.copy2(out_path, os.path.join(CFG.media_dir, media_name))

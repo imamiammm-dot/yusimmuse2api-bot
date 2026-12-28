@@ -222,6 +222,10 @@ class MuseProxyError(MuseGenerationError):
     """The account's configured proxy failed; this is not Cookie invalidation."""
 
 
+class MuseDeliveryError(MuseGenerationError):
+    """The prompt was not acknowledged by Muse's gateway (Still sending / Delivery not confirmed)."""
+
+
 class MuseSessionUnavailable(MuseGenerationError):
     """/api/session returned 200 without an assigned workspace.
 
@@ -1047,6 +1051,27 @@ class MuseEngine:
             time.sleep(0.1)
         return False
 
+    _HAS_STOP_EXPR = (
+        "(function(){"
+        "var sb=document.querySelector('[data-testid=\"hatch-composer-stop-button\"]');"
+        "if(sb&&sb.offsetParent!==null)return true;"
+        "var ms=document.querySelector('main')||document.body;"
+        "if(!ms)return false;"
+        "var bs=ms.querySelectorAll("
+        "'button[aria-label*=\"Stop\" i],button[aria-label*=\"Hentikan\" i],"
+        "button[aria-label*=\"Berhenti\" i],button[aria-label*=\"停止\"]');"
+        "for(var i=0;i<bs.length;i++){"
+        "var b=bs[i];"
+        "if(b.offsetParent===null)continue;"
+        "if(b.closest('nav,aside,[data-testid*=\"sidebar\" i]'))continue;"
+        "var c=b.closest('form,[data-testid*=\"composer\" i]');"
+        "if(!c){var p=b.parentElement;"
+        "for(var d=0;d<5&&p&&p!==ms;d++,p=p.parentElement){"
+        "if(p.querySelector('textarea,[contenteditable=\"true\"],[role=\"textbox\"]')){c=p;break;}}}"
+        "if(c)return true;"
+        "}return false;})()"
+    )
+
     def reset_thread(self, for_chat: bool = False):
         """关闭残留弹窗并确保处于干净会话且 WebSocket 已就绪。
         对于纯文本对话（for_chat=True），若当前热页面无附件、无卡死且气泡数较少，直接复用现有热连接以实现 2s 级秒回。"""
@@ -1070,11 +1095,7 @@ class MuseEngine:
                 var scope = document.querySelector('main,[class*="chat-scroll"],[class*="hatch-chat-scroll"]') || document.body;
                 var bubbleCount = scope ? scope.querySelectorAll('div[class*="hatch-chat-groupable-bubble"]').length : 0;
                 var hasAtts = document.querySelectorAll('[data-testid^="hatch-chat-attachment-presentation-"]').length > 0;
-                var hasStop = !!(document.querySelector('[data-testid="hatch-composer-stop-button"]')
-                    || document.querySelector('button[aria-label*="Stop" i]')
-                    || document.querySelector('button[aria-label*="Hentikan" i]')
-                    || document.querySelector('button[aria-label*="Berhenti" i]')
-                    || document.querySelector('button[aria-label*="停止"]'));
+                var hasStop = %s;
                 var bodyTxt = document.body ? (document.body.innerText || '') : '';
                 var hasStuck = bodyTxt.indexOf('Still sending') !== -1 || bodyTxt.indexOf('Connecting...') !== -1;
                 if (hasStop || hasStuck || hasAtts) return true;
@@ -1082,7 +1103,7 @@ class MuseEngine:
                     return bubbleCount >= 24;
                 }
                 return (window.location.pathname !== '/thread/new') || bubbleCount > 0;
-            })(%s)""" % ("true" if for_chat else "false"))
+            })(%s)""" % (self._HAS_STOP_EXPR, "true" if for_chat else "false"))
             if needs_nav:
                 self.page.send("Page.navigate", {"url": "https://muse.ai/thread/new"})
                 t_end = time.time() + 10.0
@@ -1598,6 +1619,7 @@ class MuseEngine:
         t_start = time.time()
         stable_src, stable_n = "", 0
         last_txt, txt_stable = "", 0
+        claim_txt, claim_since = "", 0.0
         refusal_last, refusal_stable = "", 0
         quota_last, quota_stable = "", 0
         seen_stop = False
@@ -1640,7 +1662,11 @@ class MuseEngine:
                 if is_match:
                     matching_atts.append(a)
 
-            att = matching_atts[-1] if matching_atts else None
+            unseen_atts = [
+                a for a in matching_atts
+                if ((a.get("vSrc") if expect == "video" else None) or a.get("src") or "") not in baseline_sources
+            ]
+            att = (unseen_atts[-1] if unseen_atts else matching_atts[-1]) if matching_atts else None
             if att:
                 src = att.get("src") or ""
                 v_src = att.get("vSrc") or ""
@@ -1683,11 +1709,7 @@ class MuseEngine:
                     var bs=[].slice.call(document.querySelectorAll('div[class*="hatch-chat-groupable-bubble"]'))
                         .filter(function(b){return /hatch-agent-bubble-bg/.test(b.className||'');});
                     var lastTxt = bs.length ? (bs[bs.length-1].innerText||'').trim() : '';
-                    var hasStop = !!(document.querySelector('[data-testid="hatch-composer-stop-button"]')
-                        || document.querySelector('button[aria-label*="Stop" i]')
-                        || document.querySelector('button[aria-label*="Hentikan" i]')
-                        || document.querySelector('button[aria-label*="Berhenti" i]')
-                        || document.querySelector('button[aria-label*="停止"]'));
+                    var hasStop = """ + self._HAS_STOP_EXPR + """;
                     var tail = document.body ? (document.body.innerText||'').slice(-1200) : '';
                     return JSON.stringify({cnt: bs.length, txt: lastTxt, stop: hasStop, tail: tail,
                         path: location.pathname || '', href: location.href || ''});
@@ -1733,7 +1755,7 @@ class MuseEngine:
             # A Stop button is also shown for messages never acknowledged by the gateway.
             if elapsed > 30.0 and cur_cnt == base_agent_cnt and re.search(
                     r"Still sending|Delivery not confirmed|正在发送|未确认送达", tail, re.I):
-                raise MuseGenerationError(
+                raise MuseDeliveryError(
                     "提示词未成功送达后端（Still sending / Delivery not confirmed），终止等待并重试")
 
             # 新版 muse 在会话没有 MuseGate 视频连接时，助手会只回一段文字并给出选项
@@ -1753,6 +1775,7 @@ class MuseEngine:
                         option_clicks += 1
                         option_txt, option_stable = "", 0
                         last_txt, txt_stable = "", 0
+                        claim_txt, claim_since = "", 0.0
                         refusal_last, refusal_stable = "", 0
                         log.info("【视频通道】助手只回了文字并给出通道选项，已自动点击: %s", clicked)
             else:
@@ -1767,6 +1790,12 @@ class MuseEngine:
                 else:
                     refusal_last, refusal_stable = refusal, 0
                 if refusal_stable >= 4 and elapsed > 8.0:
+                    ref_probe = refusal_source or refusal
+                    if self._media_quota_exhausted(ref_probe):
+                        clean_ref = self._clean_model_text(ref_probe)
+                        if self._QUOTA_EXHAUSTED_WEEKLY_RE.search(ref_probe):
+                            raise MuseQuotaExhaustedError(f"视频周额度已耗尽（恢复时间未知）: {clean_ref}")
+                        raise MuseQuotaExhaustedError(f"账号视频/媒体额度已耗尽: {clean_ref}")
                     raise MuseModelRefusalError(f"模型未生成媒体，仅返回文本: {refusal}")
             else:
                 refusal_last, refusal_stable = "", 0
@@ -1781,31 +1810,56 @@ class MuseEngine:
                         quota_last, quota_stable = cur_txt, 0
                     if quota_stable >= 3 and elapsed > 5.0:
                         clean = self._clean_model_text(cur_txt)
+                        if self._QUOTA_EXHAUSTED_WEEKLY_RE.search(cur_txt):
+                            raise MuseQuotaExhaustedError(f"视频周额度已耗尽（恢复时间未知）: {clean}")
                         raise MuseQuotaExhaustedError(f"账号视频/媒体额度已耗尽: {clean}")
                 else:
                     quota_last, quota_stable = "", 0
 
-                # Media-status text can precede a real attachment; do not fail on it.
-                is_media_report = self._media_status_pending(cur_txt)
-                if not is_media_report:
-                    if cur_txt == last_txt:
-                        txt_stable += 1
-                    else:
-                        last_txt, txt_stable = cur_txt, 0
-                    if txt_stable >= 15 and elapsed > 8.0:
-                        clean = self._clean_model_text(cur_txt)
-                        if self._media_quota_exhausted(cur_txt):
-                            raise MuseQuotaExhaustedError(f"账号视频/媒体额度已耗尽: {clean}")
-                        if self._media_service_busy(cur_txt):
-                            raise MuseServiceBusyError(
-                                f"Muse 媒体服务暂时不可用（上游过载/503），本次未生成媒体: {clean}")
-                        raise MuseModelRefusalError(
-                            f"模型未生成媒体，仅返回文本: {clean}")
-                else:
+                # Completion claims ("成品好了"/"视频 telah selesai dibuat") with no media card yet
+                # get a bounded 30s grace window so genuinely missing attachments fail over cleanly.
+                if self._media_completion_claim(cur_txt):
                     txt_stable = 0
+                    if cur_txt == claim_txt:
+                        if claim_since and time.time() - claim_since >= self._COMPLETION_CLAIM_GRACE_SEC:
+                            clean = self._clean_model_text(cur_txt)
+                            raise MuseGenerationError(
+                                f"模型宣称成品已生成但超过 {int(self._COMPLETION_CLAIM_GRACE_SEC)} 秒未出现媒体附件，终止等待并重试: {clean}"
+                            )
+                    else:
+                        claim_txt, claim_since = cur_txt, time.time()
+                else:
+                    claim_txt, claim_since = "", 0.0
+                    is_media_report = self._media_status_pending(cur_txt)
+                    if not is_media_report:
+                        if cur_txt == last_txt:
+                            txt_stable += 1
+                        else:
+                            last_txt, txt_stable = cur_txt, 0
+                        if txt_stable >= 15 and elapsed > 8.0:
+                            clean = self._clean_model_text(cur_txt)
+                            if self._media_quota_exhausted(cur_txt):
+                                if self._QUOTA_EXHAUSTED_WEEKLY_RE.search(cur_txt):
+                                    raise MuseQuotaExhaustedError(f"视频周额度已耗尽（恢复时间未知）: {clean}")
+                                raise MuseQuotaExhaustedError(f"账号视频/媒体额度已耗尽: {clean}")
+                            if self._media_service_busy(cur_txt):
+                                raise MuseServiceBusyError(
+                                    f"Muse 媒体服务暂时不可用（上游过载/503），本次未生成媒体: {clean}")
+                            if re.search(
+                                    r"This message couldn['’]t be displayed|"
+                                    r"Message formatting couldn['’]t load|"
+                                    r"\bScheduled\s+task\b|\bView\s+scheduled\s+task\b",
+                                    cur_txt, re.I):
+                                raise MuseGenerationError(
+                                    f"单账号返回异常或触发风控拦截（已切换账号重试）: {clean}")
+                            raise MuseModelRefusalError(
+                                f"模型未生成媒体，仅返回文本: {clean}")
+                    else:
+                        txt_stable = 0
             else:
                 txt_stable = 0
                 quota_last, quota_stable = "", 0
+                claim_txt, claim_since = "", 0.0
 
             # Muse accepted the click but never created a thread. Requiring a completed
             # Stop-button lifecycle, an idle page, no messages/attachments and /thread/new
@@ -1920,11 +1974,7 @@ class MuseEngine:
         "'div[class*=\"hatch-chat-groupable-bubble\"]'))"
         ".filter(function(b){return /hatch-agent-bubble-bg/.test(b.className||'');});"
         "var lastTxt=bs.length?(bs[bs.length-1].innerText||''):'';"
-        "var stop=!!(document.querySelector('[data-testid=\"hatch-composer-stop-button\"]')"
-        "||document.querySelector('button[aria-label*=\"Stop\" i]')"
-        "||document.querySelector('button[aria-label*=\"Hentikan\" i]')"
-        "||document.querySelector('button[aria-label*=\"Berhenti\" i]')"
-        "||document.querySelector('button[aria-label*=\"停止\"]'));"
+        "var stop=" + _HAS_STOP_EXPR + ";"
         "return JSON.stringify({cnt:bs.length,len:lastTxt.length,stop:stop});})()"
     )
 
@@ -1967,74 +2017,131 @@ class MuseEngine:
         clean = re.sub(r"\s+", " ", text or "").strip()
         return clean[:limit]
 
-    _QUOTA_EXHAUSTED_RE = re.compile(
-        r"(?:滚动\s*24\s*小时[^。！？!?\n]{0,40}(?:已耗尽|耗尽|已用完|用完|用尽|达到上限|上限|已满|不足|限额|耗尽周期|同一额度周期|没法|无法|不能|没能|恢复后)|"
-        r"(?:视频|内置视频|图片|媒体|生成)?(?:通道|额度|配额|限额|积分)[^。！？!?\n]{0,24}(?:已耗尽|已用完|用尽|达到上限|已满|不足|仍在耗尽周期)|"
-        r"额度恢复后(?:再|自动)?(?:生成|交付|重试|处理)|"
-        r"(?:今日|今天|24\s*小时|每日|每天)[^。！？!?\n]{0,18}(?:额度|配额|次数|限额)[^。！？!?\n]{0,14}(?:耗尽|用完|上限|已满|不足)|"
-        r"返回了?限额|仍在耗尽周期|仍在同一额度周期|没有重复探额度|不再重复探额度|"
-        r"(?:rolling\s*24[\s-]*h(?:our)?|daily|24[\s-]*h(?:our)?)\s*(?:video\s*)?(?:quota|limit|allowance|credits?)\s*(?:is\s*)?(?:exhausted|reached|used\s*up|exceeded|depleted)|"
-        r"quota\s*(?:is\s*)?(?:exhausted|exceeded|reached|depleted|used\s*up)|"
-        r"out\s*of\s*(?:credits?|quota)|\blimit\s*reached\b|"
-        r"(?:kuota|batas|kredit|limit)\s*(?:video|harian|24\s*jam)?\s*(?:sudah\s*)?(?:habis|tercapai|penuh|terlewati)|"
+    _QUOTA_EXHAUSTED_WEEKLY_RE = re.compile(
+        r"\bvideo_weekly_budget_exhausted\b|"
+        r"\b(?:(?:video|media|generation)\s+)?limit\s+for\s+(?:the\s+)?(?:past|last|rolling)\s*7\s*days?\s+"
+        r"(?:(?:is|has\s+been)\s+)?(?:exhausted|reached|exceeded|used\s+up|depleted)\b|"
+        r"\b(?:you(?:['’]ve| have)?|we(?:['’]ve| have)?)\s+(?:already\s+)?(?:reached|exceeded|used up)\s+"
+        r"(?:your |the |our )?(?:weekly|7[- ]day) (?:video|media)(?: generation)? (?:limit|quota)\b|"
+        r"\b(?:weekly|7[- ]day) (?:video|media)(?: generation)? (?:limit|quota)\s+"
+        r"(?:(?:is|has been)\s+)?(?:exhausted|reached|exceeded|used up|depleted)\b|"
+        r"(?:本周|每周|(?:过去|最近|滚动)?\s*7\s*天)(?:的)?(?:视频|媒体)(?:生成)?(?:次数|额度|配额|限额)?"
+        r"(?:已(?:经)?(?:耗尽|用完|用尽|达(?:到)?(?:了)?上限)|耗尽|用尽)|"
+        r"已(?:经)?达(?:到)?(?:了)?(?:本周|每周|滚动\s*7\s*天)(?:的)?(?:视频|媒体)(?:生成)?(?:次数|额度)?(?:上限|限额)|"
         r"(?:batas|limit|kuota)[^。！？!?\n]{0,40}(?:7\s*hari|mingguan|seminggu)[^。！？!?\n]{0,40}(?:tercapai|habis|penuh|terlewati|dibatasi)|"
         r"(?:7\s*hari|mingguan)[^。！？!?\n]{0,40}(?:batas|limit|kuota)[^。！？!?\n]{0,30}(?:tercapai|habis|penuh)|"
-        r"(?:7[-\s]*day|weekly)\s*(?:video\s*)?(?:quota|limit|allowance)\s*(?:is\s*|has\s+been\s*)?(?:exhausted|reached|used\s*up|exceeded))",
+        r"\b(?:kuota|batas)\s*(?:mingguan|7\s*hari)\b[^.\n]{0,40}\b(?:habis|tercapai|penuh|terlewati)\b",
+        re.I,
+    )
+    _QUOTA_EXHAUSTED_RE = re.compile(
+        r"(?:滚动\s*(?:24\s*小时|7\s*天)[^。！？!?\n]{0,40}(?:已耗尽|耗尽|已用完|用完|用尽|已达(?:到)?[^。！？!?\n]{0,16}上限|达到上限|达上限|上限|已满|不足|限额|耗尽周期|同一额度周期|没法|无法|不能|没能|恢复后)|"
+        r"(?:视频|内置视频|图片|媒体|生成)?(?:通道|额度|配额|限额|积分)[^。！？!?\n]{0,24}(?:已耗尽|已用完|用尽|已达(?:到)?[^。！？!?\n]{0,16}上限|达到上限|达上限|已满|不足|仍在耗尽周期)|"
+        r"额度恢复后(?:再|自动)?(?:生成|交付|重试|处理)|"
+        r"(?:今日|今天|24\s*小时|每日|每天|过去\s*7\s*天|最近\s*7\s*天|近\s*7\s*天|7\s*天|本周|每周|一周)[^。！？!?\n]{0,20}(?:视频|图片|媒体|生成)?(?:额度|配额|次数|限额|limit)[^。！？!?\n]{0,16}(?:耗尽|用完|已达|达到|上限|已满|不足|reached|exhausted|exceeded)|"
+        r"返回了?限额|仍在耗尽周期|仍在同一额度周期|没有重复探额度|不再重复探额度|"
+        r"(?:rolling\s*(?:24[\s-]*h(?:our)?|7[\s-]*days?)|past\s*7\s*days?|last\s*7\s*days?|daily|weekly|24[\s-]*h(?:our)?|7[\s-]*days?)\s*(?:video\s*)?(?:quota|limit|allowance|credits?)\s*(?:is\s*|has\s*been\s*)?(?:exhausted|reached|used\s*up|exceeded|depleted)|"
+        r"(?:quota|allowance|credits?)\s*(?:for\s+(?:the\s+)?(?:past|last|rolling)\s*(?:24[\s-]*h(?:ours?)?|7\s*days?)\s*)?(?:is\s*|has\s*been\s*)?(?:exhausted|exceeded|reached|depleted|used\s*up)|"
+        r"(?:(?:video|media|generation|token)\s+)?limit\s+for\s+(?:the\s+)?(?:past|last|rolling)\s*(?:24[\s-]*h(?:ours?)?|7\s*days?)\s*(?:is\s*|has\s*been\s*)?(?:exhausted|exceeded|reached|depleted|used\s*up)|"
+        r"(?:video|media|generation|token)\s+limit\s*(?:is\s*|has\s*been\s*)?(?:exhausted|exceeded|reached|depleted|used\s*up)|"
+        r"\b(?:video|media|image)_(?:daily|weekly)_budget_exhausted\b|"
+        r"out\s*of\s*(?:credits?|quota)|\btoken limit (?:reached|exceeded)\b|"
+        r"(?:kuota|batas|kredit|limit)\s*(?:video|harian|mingguan|24\s*jam|7\s*hari)?\s*(?:sudah\s*)?(?:habis|tercapai|penuh|terlewati))",
         re.I,
     )
 
     @classmethod
     def _media_quota_exhausted(cls, text: str) -> bool:
         clean = cls._clean_model_text(text, limit=2000)
-        return bool(clean and cls._QUOTA_EXHAUSTED_RE.search(clean))
+        if not clean or clean.endswith(("?", "？")) or re.search(
+                r"(?:尚未|仍未|没有|未)(?:达|用完|耗尽)|(?:额度|配额)(?:已经?)?恢复(?!后)|(?:额度|配额)(?:还|仍)?(?:剩余?|可用)|"
+                r"\b(?:not|never|haven['’]t|hasn['’]t)\s+(?:yet\s+)?(?:reached|exhausted|exceeded|used up)\b|"
+                r"\b(?:limit|quota)\s+(?:has\s+)?(?:reset|recovered|been restored)\b|"
+                r"\b(?:belum|tidak)\s+(?:habis|tercapai|penuh)\b", clean, re.I):
+            return False
+        return bool(cls._QUOTA_EXHAUSTED_WEEKLY_RE.search(clean) or cls._QUOTA_EXHAUSTED_RE.search(clean))
+
+    _COMPLETION_CLAIM_GRACE_SEC = 30.0
+    _MEDIA_NEGATED_RE = re.compile(
+        r"[?？]\s*$|(?:生成|撰写|制作)(?:了)?(?:视频|图片|图像)?(?:提示词|文案|脚本|清单|计划|标题)|"
+        r"\b(?:generating|creating)\s+(?:(?:a|the|your|video|image)\s+){0,3}(?:prompt|script|plan|outline)\b|"
+        r"(?:scheduled\s+task|定时任务|自动重试|this message couldn['’]t be displayed|message formatting couldn['’]t load)|"
+        r"(?:不支持|不允许|未获授权|违规|not allowed|not supported|refused)|"
+        r"(?:未|没(?:有)?|无法|不能|未能)[^。！？!?\n]{0,16}(?:生成|制作|提供|完成|交付)|"
+        r"(?:生成|制作|渲染|处理)[^。！？!?\n]{0,12}(?:失败|未成功)|"
+        r"(?:抱歉|很遗憾|对不起)|"
+        r"\b(?:not|never|hasn['’]t|wasn['’]t|isn['’]t)\s+(?:(?:be|been|successfully)\s+){0,3}"
+        r"(?:generated|created|completed|ready|supported|available)|"
+        r"\b(?:no|without)\s+(?:video|clip|image|picture|animation|media|file|mp4)\b"
+        r"[^.\n]{0,60}\b(?:generated|created|produced|ready|found)\b|"
+        r"\b(?:failed|cannot|can['’]t|could not|couldn['’]t|unable to|refused|blocked|restricted)\b"
+        r"[^.\n]{0,80}\b(?:generat(?:e|ed|ing)|creat(?:e|ed|ing)|render|provide|video|image|media|country|region)?\b|"
+        r"\b(?:video|image|render|upload)\b[^.\n]{0,32}\bfailed\b|"
+        r"\b(?:maaf|mohon\s+maaf|sorry|unfortunately|apologize|gagal|menolak|dibatasi|ditolak)\b|"
+        r"\b(?:tidak|tak|belum)\s+(?:bisa|dapat|mampu|berhasil|tersedia|didukung|jadi|ada|mendukung)\b|"
+        r"\b(?:sebagai\s+gantinya|alternatif(?:nya)?|mau\s+saya\s+(?:ganti|ubah)|ingin\s+saya\s+(?:ganti|ubah)|"
+        r"want\s+me\s+to|instead,?\s+i\s+can)\b",
+        re.I,
+    )
+    _MEDIA_FUTURE_TENSE_RE = re.compile(
+        r"\b(?:when|once|after|until)\s+(?:it(?:'s|’s|\s+is)?\s+)?"
+        r"(?:done|complete|completed|finished|ready)\b|"
+        r"(?:生成|渲染|制作)(?:完成|好|结束)(?:后|之后)",
+        re.I,
+    )
+    _MEDIA_COMPLETION_CLAIM_RE = re.compile(
+        r"\.(?:webp|png|jpe?g|mp4|webm)|imagine_media|deliverable|"
+        r"generated\s+.*image|verified\s+generated|artifact|"
+        r"(?:^|[。.!！\n])\s*我?已经?按照?[^，,。.!！？?；;\n]{1,48}(?:作为|用作)"
+        r"(?:第一帧|首帧)(?:参考图)?生成了?(?:视频)?(?=\s*(?:[，,。.!！；;]|$))|"
+        r"(?:^|[。.!！\n\s])(?:成品好了|成片好了|成品已出|成片已出|"
+        r"成品已(?:经)?(?:生成|完成|就绪)|成片已(?:经)?(?:生成|完成|就绪)|"
+        r"已(?:经)?(?:成功)?生成|生成好了|生成完毕|已完成|做好了)(?:[：:，,。！!\s]|$)|"
+        r"(?:视频|影片|短片|图片|图像)[^。！？!?\n]{0,40}"
+        r"(?:已(?:经)?(?:成功)?生成|生成(?:成功|好了|完毕|完成(?!后|之后))|已(?:经)?完成(?!后|之后)|做好了)|"
+        r"(?:已(?:经)?(?:成功)?生成|生成好了|生成完毕|已完成(?!后|之后)|做好了)"
+        r"[^。！？!?\n]{0,32}(?:视频|影片|短片|图片|图像)|"
+        r"\b(?:video|clip|image|picture|animation)\b[^.\n]{0,60}"
+        r"\b(?:generated|created|rendered|completed|ready)\b|"
+        r"\b(?:generated|created|rendered|completed)\b[^.\n]{0,32}"
+        r"\b(?:video|clip|image|picture|animation)\b|"
+        r"\b(?:video|klip|gambar|foto|animasi)\b[^.\n]{0,40}\b(?:sudah\s+(?:jadi|selesai|siap)|telah\s+(?:dibuat|dihasilkan|dirender|selesai))\b|"
+        r"^(?:sudah\s+jadi|video\s+sudah\s+jadi|gambar\s+sudah\s+jadi)\b",
+        re.I,
+    )
+
+    @classmethod
+    def _media_completion_claim(cls, text: str) -> bool:
+        """True when the reply claims the deliverable is already finished (not just in progress)."""
+        clean = cls._clean_model_text(text, limit=2000)
+        if not clean or cls._media_quota_exhausted(clean) or cls._media_service_busy(clean):
+            return False
+        if cls._MEDIA_NEGATED_RE.search(clean):
+            return False
+        stripped = cls._MEDIA_FUTURE_TENSE_RE.sub("", clean)
+        return bool(cls._MEDIA_COMPLETION_CLAIM_RE.search(stripped))
 
     @classmethod
     def _media_status_pending(cls, text: str) -> bool:
-        """A success claim can precede an attachment; it is never delivery proof."""
-        if cls._media_quota_exhausted(text):
+        """A success/ack claim can precede an attachment; it is never delivery proof."""
+        clean = cls._clean_model_text(text, limit=2000)
+        if not clean or cls._media_quota_exhausted(clean) or cls._media_service_busy(clean):
             return False
-        if re.search(
-                r"(?:未|没(?:有)?|无法|不能|未能)[^。！？!?\n]{0,16}(?:生成|制作|提供|完成)|"
-                r"(?:生成|制作|渲染|处理)[^。！？!?\n]{0,12}(?:失败|未成功)|"
-                r"\b(?:not|never|hasn['’]t|wasn['’]t|isn['’]t)\s+(?:(?:be|been|successfully)\s+){0,3}"
-                r"(?:generated|created|completed|ready)|"
-                r"\b(?:no|without)\s+(?:video|clip|image|picture|animation)\b"
-                r"[^.\n]{0,60}\b(?:generated|created|ready)|"
-                r"\b(?:failed|cannot|can['’]t|could not|couldn['’]t|unable to)\b"
-                r"[^.\n]{0,60}\b(?:generat(?:e|ed|ing)|creat(?:e|ed|ing)|render|provide|video|image)\b|"
-                r"\b(?:video|image|render|upload)\b[^.\n]{0,32}\bfailed\b|"
-                r"\b(?:gagal|tidak\s+(?:bisa|dapat|berhasil|tersedia|didukung)|belum\s+mendukung|bukan)\b[^.\n]{0,40}"
-                r"\b(?:membuat(?:kan)?|menghasilkan|video|gambar|wilayah|negara)\b",
-                text, re.I):
+        if cls._MEDIA_NEGATED_RE.search(clean):
             return False
-        return bool(re.search(
-            r"\.(?:webp|png|jpe?g|mp4|webm)|imagine_media|deliverable|"
-            r"generated\s+.*image|verified\s+generated|artifact|"
-            r"(?:^|[。.!！\n])\s*我?已经?按照?[^，,。.!！？?；;\n]{1,48}(?:作为|用作)"
-            r"(?:第一帧|首帧)(?:参考图)?生成了?(?:视频)?(?=\s*(?:[，,。.!！；;]|$))|"
-            r"^(?:已(?:经)?(?:成功)?生成|生成好了|生成完毕|已完成|做好了)(?:[，。！\s]|$)|"
-            r"(?:视频|影片|短片|图片|图像)[^。！？!?\n]{0,40}"
-            r"(?:已(?:经)?(?:成功)?生成|生成(?:成功|好了|完毕|完成)|已(?:经)?完成|做好了)|"
-            r"(?:已(?:经)?(?:成功)?生成|生成好了|生成完毕|已完成|做好了)"
-            r"[^。！？!?\n]{0,32}(?:视频|影片|短片|图片|图像)|"
-            r"\b(?:video|clip|image|picture|animation)\b[^.\n]{0,60}"
-            r"\b(?:generated|created|rendered|completed|ready)\b|"
-            r"\b(?:generated|created|rendered|completed)\b[^.\n]{0,32}"
-            r"\b(?:video|clip|image|picture|animation)\b|"
-            r"\b(?:sure|ok|okay|alright|i['’]ll|i\s+will|i['’]m|creating|generating|making|preparing|rendering|working\s+on)\b"
-            r"[^.\n]{0,60}\b(?:video|clip|image|picture|animation|generation)\b|"
-            r"\b(?:creating|generating|making|preparing|rendering)\b[^.\n]{0,40}\b(?:now|for\s+you|right\s+now)\b|"
-            r"\b(?:baik|oke|siap)\b[^.\n]{0,40}\b(?:buat(?:kan)?|membuat(?:kan)?|bikin(?:kan)?|generate|kerjakan)\b[^.\n]{0,40}"
-            r"\b(?:video|klip|gambar|foto)\b|"
-            r"\b(?:saya|aku)\b[^.\n]{0,24}\b(?:buat(?:kan)?|membuat(?:kan)?|bikin(?:kan)?|proses)\b[^.\n]{0,40}"
-            r"\b(?:video|klip|gambar|foto)\b|"
-            r"\b(?:saya|aku)\s+(?:buat(?:kan)?|kerjakan|proses)\s+sekarang\b|"
-            r"\b(?:sedang|lagi|akan|mulai)\b[^.\n]{0,32}\b(?:membuat(?:kan)?|menghasilkan|merender|memproses|proses)\b[^.\n]{0,32}"
-            r"\b(?:video|klip|gambar|foto)\b|"
-            r"\b(?:membuat(?:kan)?|menyiapkan|memproses|merender|menghasilkan)\b[^.\n]{0,60}"
-            r"\b(?:video|klip|gambar|foto|generasinya|animasi)\b|"
-            r"\b(?:video|klip|gambar|foto)\b[^.\n]{0,40}\b(?:dibuat|dihasilkan|selesai|siap|dirender)\b",
-            text, re.I))
+        # Pengakuan singkat/menengah (Indonesia/Inggris/Mandarin) bahwa proses pembuatan sedang dijalankan
+        if len(clean) <= 500 and re.search(
+                r"^(?:baik(?:lah)?|oke|ok|okay|siap|tentu|gas|noted|sure|certainly|alright|got\s+it|of\s+course|"
+                r"right\s+away|on\s+it|好的|没问题|收到|明白|行|可以)\b|"
+                r"\b(?:sedang|lagi|mulai|langsung|akan|segera|i['’]ll|i\s+will|i['’]m)\b[^.\n]{0,48}"
+                r"\b(?:(?:ku|di)?(?:buat(?:kan)?|bikin(?:kan)?|proses|render|garap|kerjakan|siapkan|hasilkan|gabung(?:kan)?|satukan|susun|sambung(?:kan)?|ekspor)|"
+                r"membuat(?:kan)?|merender|menyiapkan|menghasilkan|mengerjakan|menggabungkan|menyambung(?:kan)?|"
+                r"creat(?:e|ing)|generat(?:e|ing)|mak(?:e|ing)|prepar(?:e|ing)|render(?:ing)?|work(?:ing)?|process(?:ing)?|merg(?:e|ing)|stitch(?:ing)?|combin(?:e|ing))\b|"
+                r"\b(?:ku|aku|saya)\s*(?:buat(?:kan)?|bikin(?:kan)?|proses|render|garap|kerjakan|siapkan|gabung(?:kan)?|satukan|ekspor)\b|"
+                r"sebentar\s+lagi\s+(?:file|video|klip|gambar|hasil)[^\n]{0,40}\b(?:kirim|deliver|send)\b|"
+                r"(?:正在|马上|我来|这就)[^。！？!?\n]{0,20}(?:生成|制作|渲染|处理|做)",
+                clean, re.I):
+            return True
+        return cls._media_completion_claim(clean)
 
     # Muse's agent reports its own media-backend outages in prose, e.g.
     # "视频服务那边暂时过载了（503）" / "视频生成服务暂时不可用" / "video service is overloaded".
@@ -2070,16 +2177,17 @@ class MuseEngine:
             r"(?:国家|地区|country|region)[^\n]{0,160}(?:不支持|不可用|无法|not available|unavailable|not supported)",
             r"^(?:could not|couldn't|cannot|can't|unable to)[^\n]{0,120}video[^\n]{0,160}"
             r"(?:country|region|not available|unavailable|not supported)",
-            r"(?:maaf|video|fitur\s+video)[^\n]{0,160}(?:(?:negara|wilayah)[^\n]{0,120}(?:tidak|belum)\s*(?:didukung|tersedia)|(?:tidak|belum)\s*(?:didukung|tersedia)[^\n]{0,60}(?:negara|wilayah))",
+            r"(?:maaf|video|pembuatan\s+video|fitur\s+video|kanalnya|hasilnya)[^\n]{0,240}"
+            r"(?:(?:negara|wilayah)[^\n]{0,120}(?:tidak|belum)\s*(?:didukung|tersedia)|(?:menolak|dibatasi|tidak\s+(?:bisa|tersedia|didukung)|belum\s+(?:didukung|tersedia))[^\n]{0,140}(?:negara|wilayah))",
         ] if expect == "video" else [
             r"^(?:图片没生成成功|图片未生成成功|图片生成失败|无法生成图片)",
             r"^(?:could not|couldn't|cannot|can't|unable to)[^\n]{0,120}image",
             r"^(?:maaf|gagal|tidak\s+(?:bisa|dapat))[^\n]{0,120}(?:membuat\s+)?gambar",
         ]
         for line in reversed((text or "").splitlines()):
-            clean = cls._clean_model_text(line)
+            clean = cls._clean_model_text(line, limit=1500)
             if clean and any(re.search(pattern, clean, re.I) for pattern in patterns):
-                return clean
+                return clean[:500]
         return ""
 
     # ---------------- 取字节 ----------------
@@ -2142,11 +2250,7 @@ class MuseEngine:
         ".filter(function(b){return /hatch-agent-bubble-bg/.test(b.className||'');});"
         "var nonEmpty=bs.filter(function(b){return ((b.innerText||'').trim().length)>0;});"
         "var txt=nonEmpty.length?(nonEmpty[nonEmpty.length-1].innerText||'').trim():'';"
-        "var stop=!!(document.querySelector('[data-testid=\"hatch-composer-stop-button\"]')"
-        "||document.querySelector('button[aria-label*=\"Stop\" i]')"
-        "||document.querySelector('button[aria-label*=\"Hentikan\" i]')"
-        "||document.querySelector('button[aria-label*=\"Berhenti\" i]')"
-        "||document.querySelector('button[aria-label*=\"停止\"]'));"
+        "var stop=" + _HAS_STOP_EXPR + ";"
         "return JSON.stringify({cnt:nonEmpty.length,total:bs.length,txt:txt,stop:stop});})()"
     )
 
@@ -2221,7 +2325,7 @@ class MuseEngine:
                     except Exception:
                         tail = ""
                     if "Still sending" in tail or "Connecting..." in tail:
-                        raise MuseGenerationError("云端 VM 连接超时 (Still sending)")
+                        raise MuseDeliveryError("云端 VM 连接超时 (Still sending)")
                 continue
 
             delta = cur[len(sent):] if cur.startswith(sent) else cur
@@ -2297,18 +2401,23 @@ class MuseEngine:
       if(b.disabled||b.getAttribute('aria-disabled')==='true') return 'disabled';
       b.click(); return 'clicked';
     })(%s)"""
-    _VIEWER_IMG_JS = r"""(function(src, minW){
+    _PRE_VIEWER_IMGS_JS = (
+        "JSON.stringify([].slice.call(document.querySelectorAll('img')).map(function(m){"
+        "return m.currentSrc||m.src||'';}).filter(Boolean))"
+    )
+    _VIEWER_IMG_JS = r"""(function(src, minW, stale){
       var best=null;
       document.querySelectorAll('img').forEach(function(m){
         var s=m.currentSrc||m.src||'';
-        if(!s||s===src||!m.complete||!(m.naturalWidth>minW)) return;
-        if(m.closest('[data-testid^="hatch-chat-attachment-presentation-"]')) return;
+        if(!s||s===src||stale.indexOf(s)!==-1||!m.complete||!(m.naturalWidth>minW)) return;
+        // Hanya ambil gambar resolusi penuh yang baru terpasang di dalam modal viewer (#100)
+        if(!m.closest('[role=dialog],[aria-modal=true],[data-hatch-media-lightbox]')) return;
+        if(m.closest('form,[class*=chat-user-bubble],[class*="group/msg"],[data-testid^="hatch-chat-attachment-presentation-"]')) return;
         var area=m.naturalWidth*m.naturalHeight;
-        if(!best||area>best.area) best={src:s,w:m.naturalWidth,h:m.naturalHeight,area:area,
-          dialog:!!m.closest('[role=dialog],[aria-modal=true]')};
+        if(!best||area>best.area) best={src:s,w:m.naturalWidth,h:m.naturalHeight,area:area,dialog:true};
       });
       return JSON.stringify(best);
-    })(%s, %s)"""
+    })(%s, %s, %s)"""
     _CLOSE_VIEWER_JS = (
         "(function(){var t=document.activeElement||document.body;"
         "['keydown','keyup'].forEach(function(k){t.dispatchEvent(new KeyboardEvent(k,"
@@ -2322,6 +2431,11 @@ class MuseEngine:
         if not src or not w or max(w, h) >= 1000:
             return None
         try:
+            stale_raw = self.page.js(self._PRE_VIEWER_IMGS_JS)
+            stale = json.loads(stale_raw) if stale_raw else []
+        except Exception:  # noqa: BLE001
+            stale = []
+        try:
             opened = self.page.js(self._OPEN_VIEWER_JS % json.dumps(src))
         except Exception as exc:  # noqa: BLE001
             opened = "error: %s" % type(exc).__name__
@@ -2333,7 +2447,7 @@ class MuseEngine:
         while time.time() < deadline:
             time.sleep(0.5)
             try:
-                raw = self.page.js(self._VIEWER_IMG_JS % (json.dumps(src), w))
+                raw = self.page.js(self._VIEWER_IMG_JS % (json.dumps(src), w, json.dumps(stale)))
                 cur = json.loads(raw) if raw else None
             except Exception:  # noqa: BLE001
                 cur = None

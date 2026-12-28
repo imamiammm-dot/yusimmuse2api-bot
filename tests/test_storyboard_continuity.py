@@ -4,7 +4,6 @@ import os
 from pathlib import Path
 import sys
 import tempfile
-import time
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -25,7 +24,6 @@ with tempfile.TemporaryDirectory() as home:
     picked = app.store.pick_account(kind="video", preferred_id=a2["id"],
                                     record_use=False)
     assert picked["id"] == a2["id"], "akun terkunci harus dipilih"
-    # Akun terkunci cooldown -> jatuh ke akun lain, bukan macet.
     app.store.mark_video_cooldown(a2["id"], "batas 7 hari", mode="quota7d")
     picked = app.store.pick_account(kind="video", preferred_id=a2["id"],
                                     record_use=False)

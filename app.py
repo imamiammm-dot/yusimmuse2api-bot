@@ -54,7 +54,7 @@ from engine import (ESSENTIAL_COOKIES, MAX_REFERENCE_IMAGE_BYTES,
                     MAX_REFERENCE_IMAGES, MAX_REFERENCE_TOTAL_BYTES,
                     REFERENCE_MIME_EXT, MuseAuthError, MuseEngine, MuseGenerationError,
                     MuseModelRefusalError, RefImageSafetyError, reference_kind)
-from engine import MuseProxyError, MuseQuotaExhaustedError, MuseServiceBusyError, MuseSessionUnavailable
+from engine import MuseDeliveryError, MuseProxyError, MuseQuotaExhaustedError, MuseServiceBusyError, MuseSessionUnavailable
 import shutil
 from store import (
     EPHEMERAL_AUTH_COOKIES,
@@ -68,6 +68,7 @@ from generation_timing import QueuePolicy, QueueSettings, TaskTiming
 from proxy import normalize_server, request_proxy_context, split_proxy_url
 from thumbnails import (VIDEO_FORMATS, ThumbnailUnavailable, clear_thumbnail,
                         source_version, video_thumbnail)
+import video_qc
 
 import sys
 log = logging.getLogger("muse2api")
@@ -75,6 +76,7 @@ log = logging.getLogger("muse2api")
 # Muse media-backend outages ("视频服务过载（503）") are retried; see _run_generation_locked.
 BUSY_RETRIES = max(0, int(os.environ.get("MUSE2API_BUSY_RETRIES", "3")))
 QUOTA_RETRIES = max(1, int(os.environ.get("MUSE2API_QUOTA_RETRIES", "4")))
+DELIVERY_RETRIES = max(0, int(os.environ.get("MUSE2API_DELIVERY_RETRIES", "2")))
 BUSY_RETRY_DELAY = max(0.0, float(os.environ.get("MUSE2API_BUSY_RETRY_DELAY", "20")))
 BUSY_RETRY_MIN_REMAINING = max(0.0, float(os.environ.get("MUSE2API_BUSY_RETRY_MIN_REMAINING", "180")))
 # While muse.ai is overloaded a failed video turn costs 6-7 minutes before it says so.
@@ -83,6 +85,16 @@ BUSY_RETRY_MIN_REMAINING = max(0.0, float(os.environ.get("MUSE2API_BUSY_RETRY_MI
 VIDEO_HEDGE = os.environ.get("MUSE2API_VIDEO_HEDGE", "1") != "0"
 VIDEO_HEDGE_WINDOW = max(0.0, float(os.environ.get("MUSE2API_VIDEO_HEDGE_WINDOW", "1200")))
 VIDEO_HEDGE_LEASE_TIMEOUT = max(0.1, float(os.environ.get("MUSE2API_VIDEO_HEDGE_LEASE_TIMEOUT", "5")))
+# Cap attempt pertama video agar retry ke akun lain masih kebagian budget timeout.
+VIDEO_ATTEMPT_TIMEOUT = max(0.0, float(os.environ.get("MUSE2API_VIDEO_ATTEMPT_TIMEOUT", "600")))
+
+
+def _attempt_timeout(kind: str, attempt: int, remaining: float) -> float:
+    """Per-attempt engine timeout; only the first video attempt is capped."""
+    if (kind == "video" and attempt == 0 and VIDEO_ATTEMPT_TIMEOUT > 0
+            and remaining > VIDEO_ATTEMPT_TIMEOUT * 1.5):
+        return VIDEO_ATTEMPT_TIMEOUT
+    return remaining
 _OVERLOAD_LOCK = threading.Lock()
 _last_overload = 0.0
 
@@ -121,6 +133,10 @@ def _seed_overload_from_tasks(tasks, now: float | None = None):
 
 class MuseCancelledError(MuseGenerationError):
     """The parallel attempt was stopped because the other one already delivered."""
+
+
+class MuseSlideVideoError(MuseGenerationError):
+    """Hasil video terdeteksi cuma gambar slide/diam (dugaan blokir region)."""
 log.setLevel(logging.INFO)
 if not log.handlers:
     _h = logging.StreamHandler(sys.stdout)
@@ -203,6 +219,7 @@ class AccountPoolManager:
                 rotate: bool = True, force_rotate: bool = False,
                 timeout: float | None = 60.0, record_use: bool = True,
                 kind: str | None = None, extra_exclude: set[str] | None = None,
+                avoid_proxies: set[str] | None = None,
                 owner_id: int | None = None, include_unowned: bool = True) -> dict:
         deadline = None if timeout is None else time.monotonic() + timeout
         extra = set(extra_exclude or ())
@@ -233,6 +250,8 @@ class AccountPoolManager:
                     )
                     if kind is not None:
                         pick_kw["kind"] = kind
+                    if avoid_proxies:
+                        pick_kw["avoid_proxies"] = avoid_proxies
                     acc = self.store.pick_account(**pick_kw)
                     if acc:
                         self.busy_accounts.add(acc["id"])
@@ -870,7 +889,7 @@ def build_image_prompt(r: ImageRequest, kinds: list[str] | None = None) -> str:
         parts = [f"Berdasarkan materi referensi yang saya unggah saat ini ({_describe_kinds(kinds)}; {_reference_legend(kinds)}; "
                  f"hanya gunakan lampiran yang baru diunggah ini) "
                  f"buat/edit dan hasilkan satu gambar: {r.prompt.strip()}"]
-    elif len(refs) > 1 and _REFERENCE_TOKEN.search(r.prompt):
+    elif has_ref and _REFERENCE_TOKEN.search(r.prompt):
         parts = [f"Berdasarkan gambar referensi yang saya unggah ({_reference_legend(kinds)}), buat/edit gambar: {r.prompt.strip()}"]
     elif has_ref:
         parts = [f"Berdasarkan gambar referensi yang saya unggah saat ini, buat/edit gambar: {r.prompt.strip()}"]
@@ -896,6 +915,8 @@ def build_image_prompt(r: ImageRequest, kinds: list[str] | None = None) -> str:
 
     if has_ref and "image" in kinds:
         parts.append("Kebersihan gambar: hapus semua teks, watermark, tanda tangan, dan logo dari gambar referensi (clean image without any watermark, text, or logo)")
+
+    parts.append("Eksekusi langsung: hasilkan dan kirimkan gambar jadinya secara langsung sekali jalan, jangan berhenti untuk konfirmasi ulang atau hanya memberi pilihan")
 
     if r.extra:
         parts.append(r.extra)
@@ -1210,10 +1231,10 @@ def build_video_prompt(r: VideoRequest, kinds: list[str] | None = None) -> str:
         reference_instruction = (
             f"Buat video berdasarkan materi referensi yang saya unggah ({_describe_kinds(kinds)}) "
             f"({_reference_legend(kinds)}; hanya gunakan lampiran yang baru diunggah ini, jangan pakai materi lama)")
-    elif len(refs) > 1 and _REFERENCE_TOKEN.search(user_prompt):
+    elif has_ref and _REFERENCE_TOKEN.search(user_prompt):
         reference_instruction = (
             f"Buat video berdasarkan {len(refs)} gambar referensi yang saya unggah ({_reference_legend(kinds)}; "
-            "gunakan gambar pertama sebagai frame awal jika tidak ditentukan lain; jangan pakai gambar lama)")
+            "atur kemunculan tiap gambar sesuai skrip/adegan — JANGAN paksa referensi menjadi frame awal detik ke-0 kecuali diminta eksplisit; jangan pakai gambar lama)")
     elif len(refs) > 1:
         reference_instruction = (
             f"Buat video berdasarkan {len(refs)} gambar referensi yang saya unggah (gunakan gambar pertama sebagai frame awal, "
@@ -1226,7 +1247,8 @@ def build_video_prompt(r: VideoRequest, kinds: list[str] | None = None) -> str:
     mode_note = video_mode_instruction(r.video_mode, kinds)
     if mode_note:
         reference_instruction = f"{reference_instruction}; {mode_note}"
-    gen_word = "video dari gambar" if all(k == "image" for k in kinds) else "video"
+    has_ref_token = bool(has_ref and _REFERENCE_TOKEN.search(user_prompt))
+    gen_word = "video" if (has_ref_token or not all(k == "image" for k in kinds)) else "video dari gambar"
     is_vertical = ratio == "9:16"
 
     parts = []
@@ -1253,7 +1275,7 @@ def build_video_prompt(r: VideoRequest, kinds: list[str] | None = None) -> str:
             parts.append(f"Buat video baru dari teks (tanpa gambar referensi): hasilkan video (durasi tepat {dur} detik): {user_prompt}")
 
     parts.append("Instruksi kanal: langsung gunakan kanal video bawaan Muse (built-in video channel) untuk membuat dan mengirimkan file video jadinya, "
-                 "tanpa perlu menanyakan konfirmasi koneksi MuseGate")
+                 "tanpa perlu menanyakan konfirmasi koneksi MuseGate. Eksekusi langsung sekali jalan: jangan berhenti menanyakan konfirmasi detail naskah/kecepatan bicara atau menulis opsi revisi saja")
     if r.resolution:
         parts.append(f"Spesifikasi kualitas: {r.resolution}")
     if r.extra:
@@ -1430,7 +1452,8 @@ def _idle_account_count(kind: str | None = None, owner_id: int | None = None,
                and a.get("enabled", True) and a.get("cookies")
                and a.get("ok") is not False
                and a.get("id") not in busy
-               and (kind != "video" or (a.get("video_cooldown_until") or 0) <= now))
+               and (kind != "video" or (not store.is_region_blocked(a)
+                                        and (a.get("video_cooldown_until") or 0) <= now)))
 
 
 def _hedge_error(errors: list[BaseException]) -> BaseException:
@@ -1519,8 +1542,10 @@ _REGION_RESTRICTED_RE = re.compile(
     r"国家/地区暂不支持|不支持视频生成|"
     r"(?:country|region)[^\n]{0,40}(?:not\s+(?:available|supported)|unavailable)|"
     r"(?:not\s+(?:available|supported)|unavailable)[^\n]{0,40}(?:country|region)|"
-    r"(?:negara|wilayah)[^\n]{0,60}(?:tidak|belum)\s*(?:didukung|tersedia)|"
-    r"(?:tidak|belum)\s*(?:didukung|tersedia)[^\n]{0,40}(?:di\s+)?(?:negara|wilayah)",
+    r"(?:negara|wilayah)[^\n]{0,100}(?:tidak|belum)\s*(?:didukung|tersedia)|"
+    r"(?:menolak|dibatasi|tidak\s+(?:bisa|dapat|tersedia|didukung)|belum\s+(?:didukung|tersedia))[^\n]{0,120}(?:di\s+)?(?:negara|wilayah)|"
+    r"(?:generasi video|fitur video|kanal video)[^\n]{0,80}(?:tidak|belum)\s*tersedia[^\n]{0,60}(?:akun|wilayah|negara|region)|"
+    r"video generation[^\n]{0,60}not\s+available[^\n]{0,60}(?:account|region|country)",
     re.I,
 )
 
@@ -1572,6 +1597,7 @@ def _run_generation_locked(prompt: str, kind: str, timeout: int,
             _generation_callback(on_queue, queued)
 
     tried_ids: set[str] = set()
+    tried_proxies: set[str] = set()
     cur_acc = lease(account_id=account_id, preferred_id=preferred_id, rotate=True, kind=kind,
                     owner_id=owner_id, include_unowned=include_unowned)
     if deadline is None:
@@ -1581,15 +1607,18 @@ def _run_generation_locked(prompt: str, kind: str, timeout: int,
         if on_acquired:
             on_acquired()
         # Two attempts for ordinary failures; quota exhaustion gets up to QUOTA_RETRIES
-        # instant failovers onto fresh accounts; global 503 gets BUSY_RETRIES after a pause.
-        attempt_limit, busy_used, quota_used, attempt, first_busy = 2, 0, 0, -1, None
+        # instant failovers onto fresh accounts; unacknowledged gateway delivery gets
+        # DELIVERY_RETRIES extra failovers preferring a different exit; global 503 gets BUSY_RETRIES.
+        attempt_limit, busy_used, quota_used, delivery_used, attempt, first_busy = 2, 0, 0, 0, -1, None
         while True:
             attempt += 1
             busy = isinstance(last_exc, MuseServiceBusyError)
             region_hit = _is_region_restricted_error(last_exc)
+            slide_hit = isinstance(last_exc, MuseSlideVideoError)
             quota7d_hit = _is_video_quota_7d_error(last_exc)
             quota_hit = (isinstance(last_exc, MuseQuotaExhaustedError)
-                         or region_hit or quota7d_hit)
+                         or region_hit or slide_hit or quota7d_hit)
+            delivery_hit = isinstance(last_exc, MuseDeliveryError)
             if busy:
                 first_busy = first_busy or last_exc
             if busy and busy_used < BUSY_RETRIES:
@@ -1597,6 +1626,9 @@ def _run_generation_locked(prompt: str, kind: str, timeout: int,
                 attempt_limit += 1
             if quota_hit and not account_id and quota_used < QUOTA_RETRIES:
                 quota_used += 1
+                attempt_limit += 1
+            if delivery_hit and not account_id and delivery_used < DELIVERY_RETRIES:
+                delivery_used += 1
                 attempt_limit += 1
             if attempt >= attempt_limit:
                 break
@@ -1608,7 +1640,7 @@ def _run_generation_locked(prompt: str, kind: str, timeout: int,
                 if last_exc is not None:
                     break
                 raise MuseGenerationError("生成时限已到（不含排队时间），已停止等待")
-            if quota_hit and deadline - time.monotonic() < 60:
+            if (quota_hit or delivery_hit) and deadline - time.monotonic() < 60:
                 break
             if busy:
                 if deadline - time.monotonic() < BUSY_RETRY_DELAY + BUSY_RETRY_MIN_REMAINING:
@@ -1624,22 +1656,27 @@ def _run_generation_locked(prompt: str, kind: str, timeout: int,
                 if old_id:
                     if not busy:
                         tried_ids.add(old_id)
+                        tried_proxies.add(store._account_proxy_key(cur_acc))
                     ACCOUNT_POOL.release(old_id)
                 cur_acc = None
                 try:
                     alt = lease(rotate=True, force_rotate=True, kind=kind,
                                 extra_exclude=None if busy else tried_ids,
+                                avoid_proxies=None if busy else tried_proxies,
                                 owner_id=owner_id, include_unowned=include_unowned)
                 except (MuseAuthError, MuseGenerationError) as lease_err:
                     raise (lease_err if isinstance(lease_err, MuseQuotaExhaustedError) else last_exc)
                 cur_acc = alt
                 if not alt or (old_id and alt["id"] == old_id and not busy):
                     break
-                if region_hit:
+                if region_hit or slide_hit:
                     log.info("【地区受限换号】原账号 %s 所在地区不支持视频生成，自动切换新账号 %s 继续生成",
                              old_id, cur_acc["id"])
                 elif quota_hit:
                     log.info("【额度换号】原账号 %s 已冷却，自动切换新账号 %s 继续生成", old_id, cur_acc["id"])
+                elif delivery_hit:
+                    log.info("【送达换号】原账号 %s 未确认送达，已切换新账号 %s（优先避开同代理出口）继续生成",
+                             old_id, cur_acc["id"])
             _generation_callback(on_account, cur_acc["id"], attempt + 1)
             try:
                 _bind_account_proxy(cur_acc)
@@ -1659,9 +1696,24 @@ def _run_generation_locked(prompt: str, kind: str, timeout: int,
                 if stop_event is not None:
                     engine_kwargs["stop_event"] = stop_event
                 res = engine.generate(cur_acc["cookies"], prompt, expect=kind,
-                                      timeout=remaining, expires=cur_acc.get("cookies_exp"),
+                                      timeout=_attempt_timeout(kind, attempt, remaining),
+                                      expires=cur_acc.get("cookies_exp"),
                                       account_id=cur_acc["id"], on_progress=on_progress,
                                       reference_image=reference_image, **engine_kwargs)
+                if kind == "video" and os.environ.get("MUSE2API_SLIDE_QC", "1") != "0":
+                    qc_path = res.get("path") or os.path.join(
+                        CFG.media_dir, res.get("filename") or "")
+                    motion = video_qc.motion_qc(qc_path)
+                    res["motion_qc"] = motion
+                    log.info("【QC gerak】akun %s skor MAD median=%s identik=%s slide=%s",
+                             cur_acc["id"], motion.get("median_mad"),
+                             motion.get("identical_frac"), motion.get("slide"))
+                    if motion.get("slide"):
+                        raise MuseSlideVideoError(
+                            "Hasil video cuma gambar slide/diam "
+                            f"(skor gerak {motion.get('median_mad')}, "
+                            f"frame identik {motion.get('identical_frac')}), "
+                            "diduga akun kena batasan region")
                 store.mark(cur_acc["id"], True, "")
                 if kind == "video":
                     store.record_video_success(cur_acc["id"])
@@ -1699,6 +1751,18 @@ def _record_generation_failure(cur_acc: dict, exc: Exception, kind: str = "video
         return exc
     if _is_region_restricted_error(exc):
         msg = f"[REGION_RESTRICTED] {str(exc)[:180]}"
+        store.mark_region_blocked(cur_acc["id"], str(exc)[:200])
+        if kind == "video":
+            store.mark_video_cooldown(cur_acc["id"], msg, mode="quota")
+        store.mark(cur_acc["id"], True, msg)
+        try:
+            engine.reset_thread()
+        except Exception:
+            pass
+        return exc
+    if isinstance(exc, MuseSlideVideoError):
+        msg = f"[REGION_RESTRICTED] {str(exc)[:180]}"
+        store.mark_region_blocked(cur_acc["id"], str(exc)[:200])
         if kind == "video":
             store.mark_video_cooldown(cur_acc["id"], msg, mode="quota")
         store.mark(cur_acc["id"], True, msg)
@@ -1708,12 +1772,9 @@ def _record_generation_failure(cur_acc: dict, exc: Exception, kind: str = "video
             pass
         return exc
     if kind == "video" and _is_video_quota_7d_error(exc):
-        # Kena batas video 7 hari: singkirkan akun dari antrian generate
-        # (parkir bertahap sampai batasnya habis), retry pakai akun lain.
         until = store.mark_video_cooldown(cur_acc["id"], str(exc), mode="quota7d")
-        log.warning("【Batas 7 hari】akun %s disingkirkan dari antrian generate "
-                    "sampai %s", cur_acc["id"],
-                    time.strftime("%d %b %H:%M", time.localtime(until)))
+        log.warning("【Batas 7 hari】akun %s disingkirkan dari antrian generate sampai %s",
+                    cur_acc["id"], time.strftime("%d %b %H:%M", time.localtime(until)))
         try:
             engine.reset_thread()
         except Exception:
@@ -1721,15 +1782,22 @@ def _record_generation_failure(cur_acc: dict, exc: Exception, kind: str = "video
         return exc
     if isinstance(exc, MuseQuotaExhaustedError):
         if kind == "video":
-            until = store.mark_video_cooldown(cur_acc["id"], str(exc), mode="quota")
-            log.warning("【额度冷却】账号 %s 触发 24h 视频额度上限，已自动冷却至 %s",
-                        cur_acc["id"], time.strftime("%H:%M", time.localtime(until)))
+            weekly = str(exc).startswith("视频周额度已耗尽") or store.is_weekly_video_quota_reason(str(exc))
+            until = store.mark_video_cooldown(cur_acc["id"], str(exc), mode="weekly" if weekly else "quota")
+            wake_str = store.format_cooldown_wake(until)
+            kind_label = "7天" if weekly else "24h"
+            log.warning("【额度冷却】账号 %s 触发 %s 视频额度上限，已自动冷却至 %s",
+                        cur_acc["id"], kind_label, wake_str)
         else:
             store.mark(cur_acc["id"], True, f"额度受限: {str(exc)[:180]}")
         try:
             engine.reset_thread()
         except Exception:
             pass
+        return exc
+    if isinstance(exc, MuseDeliveryError):
+        store.mark(cur_acc["id"], True, f"任务异常: {str(exc)[:200]}")
+        engine.close_current_page()
         return exc
     if isinstance(exc, MuseGenerationError):
         if kind == "video" and "等待生成超时" in str(exc):
@@ -1856,7 +1924,7 @@ def _queue_image(req: ImageRequest, prompt: str, reference_images: list[str],
                 on_acquired=_on_acquired, on_account=timing.account,
                 on_queue=timing.queued, on_error=timing.error,
                 owner_id=owner_id, include_unowned=include_unowned,
-                stop_event=stop_ev, preferred_id=getattr(req, "preferred_account_id", None))
+                stop_event=stop_ev)
             # Store only media metadata, not large base64 payloads or reference credentials.
             store.update_task(tid, status="completed", progress=100, account=acc_id,
                               **timing.finish(),
@@ -2057,6 +2125,7 @@ async def create_video(req: VideoRequest, request: Request, _=Depends(auth)):
                 stop_event=stop_ev, preferred_id=getattr(req, "preferred_account_id", None))
             vurl = media_url(res["filename"])
             store.update_task(tid, status="completed", progress=100, account=acc_id,
+                              motion_qc=res.get("motion_qc"),
                               **timing.finish(),
                               url=vurl,
                               video={"url": vurl},
@@ -3039,6 +3108,22 @@ async def clear_account_cooldown(aid: str, _=Depends(auth)):
     if not store.get_account(aid):
         raise HTTPException(404, "账号不存在")
     store.clear_video_cooldown(aid)
+    return {"ok": True}
+
+
+@app.get("/admin/accounts/region-blocked")
+def list_region_blocked_accounts(request: Request, _=Depends(auth)):
+    owner_id, include_unowned = _owner_scope(request)
+    items = store.list_region_blocked(owner_id=owner_id,
+                                      include_unowned=include_unowned)
+    return {"accounts": items, "count": len(items)}
+
+
+@app.post("/admin/accounts/{aid}/clear-region-blocked")
+async def clear_account_region_blocked(aid: str, _=Depends(auth)):
+    if not store.get_account(aid):
+        raise HTTPException(404, "账号不存在")
+    store.clear_region_blocked(aid)
     return {"ok": True}
 
 

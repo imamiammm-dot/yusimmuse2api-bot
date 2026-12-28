@@ -17,6 +17,67 @@ _LATIN_HINT_RE = re.compile(r"[A-Za-z]")
 _NON_LATIN_SCRIPT_RE = re.compile(r"[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af\u0400-\u04ff\u0600-\u06ff]")
 
 
+def classify_motion(diffs: list[float]) -> dict:
+    """Klasifikasi gerak dari MAD (mean abs diff) antar-frame berdekatan.
+
+    Video slide/diam (akun kena batasan region kadang hanya menghasilkan
+    slideshow gambar diam) punya mayoritas frame nyaris identik. Ambang
+    konservatif agar video normal yang lambat tidak false-positive.
+    """
+    if not diffs:
+        return {"slide": False, "score": None, "median_mad": None,
+                "identical_frac": None, "low_frac": None, "samples": 0}
+    ordered = sorted(diffs)
+    median = ordered[len(ordered) // 2]
+    identical = sum(1 for d in diffs if d < 0.08) / len(diffs)
+    low = sum(1 for d in diffs if d < 0.5) / len(diffs)
+    slide = identical >= 0.55 or (median < 0.12 and low >= 0.90)
+    return {"slide": bool(slide), "score": round(float(median), 3),
+            "median_mad": round(float(median), 3),
+            "identical_frac": round(identical, 3),
+            "low_frac": round(low, 3), "samples": len(diffs)}
+
+
+def motion_qc(clip_path: str, timeout: int = 120) -> dict:
+    """Ukur gerak video: decode kecil grayscale, MAD antar-frame berdekatan.
+
+    Gagal mengukur (ffmpeg tidak ada/file rusak) mengembalikan slide=False
+    agar generate tidak ikut gagal karena QC.
+    """
+    result = {"slide": False, "score": None, "median_mad": None,
+              "identical_frac": None, "low_frac": None, "samples": 0}
+    if not os.path.isfile(clip_path) or not shutil.which("ffmpeg"):
+        return result
+    width, height = 96, 54
+    try:
+        proc = subprocess.run(
+            ["ffmpeg", "-v", "error", "-i", clip_path,
+             "-vf", f"scale={width}:{height},format=gray",
+             "-an", "-f", "rawvideo", "-"],
+            capture_output=True, timeout=timeout, check=False)
+    except (subprocess.TimeoutExpired, OSError):
+        return result
+    raw = proc.stdout or b""
+    frame = width * height
+    count = len(raw) // frame
+    if count < 12:
+        return result
+    try:
+        import numpy as np
+        arr = np.frombuffer(raw[:count * frame], dtype=np.uint8)
+        arr = arr.reshape(count, frame).astype(np.int16)
+        diffs = np.abs(np.diff(arr, axis=0)).mean(axis=1).tolist()
+    except Exception:
+        diffs = []
+        prev = None
+        for i in range(count):
+            cur = raw[i * frame:(i + 1) * frame]
+            if prev is not None:
+                diffs.append(sum(abs(a - b) for a, b in zip(cur, prev)) / frame)
+            prev = cur
+    return classify_motion([float(d) for d in diffs])
+
+
 def _parse_intervals(text: str, start_pat: str, end_pat: str, total_dur: float) -> list[tuple[float, float]]:
     starts = [float(m.group(1)) for m in re.finditer(start_pat, text)]
     ends = [float(m.group(1)) for m in re.finditer(end_pat, text)]

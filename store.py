@@ -1,8 +1,10 @@
 """账号池与任务存储（JSON 落盘，原子写）。"""
 from __future__ import annotations
 
+import datetime as _dt
 import json
 import os
+import re
 import tempfile
 import threading
 import time
@@ -237,12 +239,96 @@ class Store:
                 item["expires_estimated"] = not _is_pos(ce.get("hatch_vml"))
                 vts = self._prune_video_ts(a, now)
                 v_until = int(a.get("video_cooldown_until") or 0)
+                region_flag = (
+                    bool(a.get("region_restricted"))
+                    or "REGION_RESTRICTED" in str(a.get("video_cooldown_reason") or "").upper()
+                    or "REGION_RESTRICTED" in str(a.get("note") or "").upper()
+                )
+                item["region_restricted"] = region_flag
                 item["video_24h_count"] = len(vts)
                 item["video_next_slot_at"] = (min(vts) + 86400) if vts else None
                 item["video_cooldown_until"] = v_until if v_until > now else None
                 item["video_cooldown_left"] = max(0, v_until - now)
-                item["video_cooldown_reason"] = (a.get("video_cooldown_reason") or "") if v_until > now else ""
+                item["video_cooldown_reason"] = (
+                    (a.get("video_cooldown_reason") or "")
+                    if (v_until > now or region_flag)
+                    else ""
+                )
+                if region_flag and "REGION_RESTRICTED" not in str(item.get("note") or "").upper():
+                    item["note"] = (a.get("video_cooldown_reason") or "[REGION_RESTRICTED] Wilayah tidak didukung")[:300]
                 out.append(item)
+            return out
+
+    @staticmethod
+    def is_region_blocked(acc: dict) -> bool:
+        """Akun kena batasan region: flag permanen atau alasan cooldown mengandung REGION_RESTRICTED."""
+        if acc.get("region_restricted") or acc.get("region_blocked_at"):
+            return True
+        return "REGION_RESTRICTED" in str(acc.get("video_cooldown_reason") or "").upper() or "REGION_RESTRICTED" in str(acc.get("note") or "").upper()
+
+    @classmethod
+    def region_blocked_info(cls, acc: dict) -> dict | None:
+        if not cls.is_region_blocked(acc):
+            return None
+        reason = (acc.get("region_blocked_reason")
+                  or acc.get("video_cooldown_reason")
+                  or acc.get("note") or "")
+        reason = reason.replace("[REGION_RESTRICTED]", "").strip()
+        return {
+            "id": acc.get("id"),
+            "label": acc.get("label") or acc.get("id"),
+            "email": acc.get("email") or "",
+            "region_blocked_at": acc.get("region_blocked_at") or acc.get("checked_at"),
+            "region_blocked_reason": reason[:200],
+        }
+
+    def mark_region_blocked(self, aid: str, reason: str) -> bool:
+        with _LOCK:
+            now = int(time.time())
+            changed = False
+            for a in self.accounts:
+                if a["id"] == aid:
+                    if not a.get("region_blocked_at"):
+                        a["region_blocked_at"] = now
+                    a["region_blocked_reason"] = (reason or "")[:200]
+                    a["region_restricted"] = True
+                    changed = True
+                    break
+            if changed:
+                _write(self.cfg.accounts_file, self.accounts)
+            return changed
+
+    def clear_region_blocked(self, aid: str) -> bool:
+        """Bersihkan flag blokir region & cooldown region agar akun bisa dipilih lagi untuk video."""
+        with _LOCK:
+            changed = False
+            for a in self.accounts:
+                if a["id"] == aid:
+                    a.pop("region_blocked_at", None)
+                    a.pop("region_blocked_reason", None)
+                    a["region_restricted"] = False
+                    if "REGION_RESTRICTED" in str(a.get("video_cooldown_reason") or "").upper():
+                        a["video_cooldown_until"] = 0
+                        a["video_cooldown_reason"] = ""
+                    if "REGION_RESTRICTED" in str(a.get("note") or "").upper():
+                        a["note"] = "Status blokir region dibersihkan"
+                    changed = True
+                    break
+            if changed:
+                _write(self.cfg.accounts_file, self.accounts)
+            return changed
+
+    def list_region_blocked(self, owner_id: int | None = None,
+                            include_unowned: bool = True) -> list[dict]:
+        with _LOCK:
+            out = []
+            for a in self.accounts:
+                if not self.matches_owner(a, owner_id, include_unowned):
+                    continue
+                info = self.region_blocked_info(a)
+                if info:
+                    out.append(info)
+            out.sort(key=lambda x: x.get("region_blocked_at") or 0, reverse=True)
             return out
 
     def delete_account(self, aid: str) -> bool:
@@ -258,6 +344,54 @@ class Store:
     VIDEO_QUOTA_BUFFER_SEC = 300         # 超过 24h 最旧记录再多留 5 分钟缓冲
     VIDEO_TIMEOUT_SHORT_COOLDOWN = 1200  # 新号偶发超时冷却 20 分钟
     VIDEO_TIMEOUT_HIGH_USAGE = 25        # 24h 已跑 >=25 条再超时视为大概率额度满
+
+    _WEEKLY_QUOTA_RE = re.compile(
+        r"video_weekly_budget_exhausted|(?:过去|最近|近|滚动)?\s*7\s*天|一周|本周|每周|"
+        r"(?:past|last|rolling)\s*7\s*days?|\b7[\s-]*days?\b|(?:^|[^a-z])weekly(?:[^a-z]|$)",
+        re.I,
+    )
+
+    @classmethod
+    def is_weekly_video_quota_reason(cls, reason: str) -> bool:
+        return bool(reason and cls._WEEKLY_QUOTA_RE.search(reason))
+
+    @staticmethod
+    def format_cooldown_wake(until: int, now: int | None = None) -> str:
+        cur = int(now if now is not None else time.time())
+        fmt = "%m-%d %H:%M" if (until - cur) >= 20 * 3600 else "%H:%M"
+        return time.strftime(fmt, time.localtime(until))
+
+    @staticmethod
+    def _weekly_reset_ts(acc: dict) -> int:
+        """Parse account quota snapshot's weekly reset date to timestamp, or 0."""
+        quota = acc.get("quota") or {}
+        text = str(quota.get("weekly_reset") or "").strip().rstrip(".")
+        if not text:
+            return 0
+        now_dt = _dt.datetime.now()
+        fmts = ("%b %d, %Y", "%B %d, %Y", "%b %d", "%B %d",
+                "%Y-%m-%d", "%Y/%m/%d", "%m-%d", "%m/%d")
+        for fmt in fmts:
+            try:
+                parsed = _dt.datetime.strptime(text, fmt)
+            except ValueError:
+                continue
+            if "%Y" not in fmt:
+                parsed = parsed.replace(year=now_dt.year)
+                if (now_dt - parsed).days > 1:
+                    parsed = parsed.replace(year=now_dt.year + 1)
+            return int(parsed.timestamp())
+        return 0
+
+    @staticmethod
+    def _account_proxy_key(acc: dict) -> str:
+        pr = acc.get("proxy")
+        if isinstance(pr, dict):
+            srv = str(pr.get("server") or pr.get("url") or "").strip().lower()
+            return srv or "__direct__"
+        if isinstance(pr, str) and pr.strip():
+            return pr.strip().lower()
+        return "__direct__"
 
     @classmethod
     def _prune_video_ts(cls, acc: dict, now: float | None = None) -> list[int]:
@@ -280,7 +414,8 @@ class Store:
             live = [a for a in self.accounts
                     if self.matches_owner(a, owner_id, include_unowned)
                     and a.get("enabled", True) and a.get("cookies")
-                    and a.get("ok") is not False and a["id"] not in excl]
+                    and a.get("ok") is not False and a["id"] not in excl
+                    and not self.is_region_blocked(a)]
             if not live:
                 return None
             if any((a.get("video_cooldown_until") or 0) <= now for a in live):
@@ -298,6 +433,7 @@ class Store:
                 and a.get("enabled", True) and a.get("cookies")
                 and a.get("ok") is not False
                 and a["id"] not in excl
+                and not self.is_region_blocked(a)
                 and (a.get("video_cooldown_until") or 0) <= now
                 for a in self.accounts
             )
@@ -315,6 +451,9 @@ class Store:
                     a["video_quota_streak"] = 0
                     a["video_quota7d_streak"] = 0
                     a["video_timeout_streak"] = 0
+                    a["region_restricted"] = False
+                    a.pop("region_blocked_at", None)
+                    a.pop("region_blocked_reason", None)
                     break
             _write(self.cfg.accounts_file, self.accounts)
 
@@ -328,17 +467,21 @@ class Store:
                 vts = self._prune_video_ts(a, now)
                 a["video_timestamps"] = vts
                 rolling_wake = (min(vts) + self.VIDEO_WINDOW_SEC + self.VIDEO_QUOTA_BUFFER_SEC) if vts else 0
+                is_weekly = (mode == "weekly") or (mode == "quota" and self.is_weekly_video_quota_reason(reason))
 
                 if mode == "quota7d":
-                    # Batas video 7 hari: singkirkan dari antrian generate.
-                    # Waktu reset pastinya tidak diketahui, jadi parkir
-                    # bertahap 1 -> 2 -> 4 -> 7 hari; kalau saat dicoba lagi
-                    # masih kena batas, parkirnya makin lama sampai batas
-                    #nya benar-benar habis. Sukses video mereset streak.
                     streak = int(a.get("video_quota7d_streak") or 0) + 1
                     a["video_quota7d_streak"] = streak
                     park = (86400, 2 * 86400, 4 * 86400, 7 * 86400)[min(streak - 1, 3)]
                     until = now + park
+                elif is_weekly:
+                    streak = int(a.get("video_quota_streak") or 0) + 1
+                    a["video_quota_streak"] = streak
+                    reset_ts = self._weekly_reset_ts(a)
+                    if reset_ts and reset_ts > now:
+                        until = max(now + self.VIDEO_QUOTA_MIN_COOLDOWN, reset_ts)
+                    else:
+                        until = now + self.VIDEO_QUOTA_MAX_COOLDOWN
                 elif mode == "quota":
                     streak = int(a.get("video_quota_streak") or 0) + 1
                     a["video_quota_streak"] = streak
@@ -362,8 +505,10 @@ class Store:
 
                 a["video_cooldown_until"] = int(until)
                 a["video_cooldown_reason"] = (reason or "")[:200]
-                wake_str = time.strftime("%H:%M", time.localtime(until))
-                tag = "额度冷却" if mode == "quota" else "超时冷却"
+                if "REGION_RESTRICTED" in (reason or "").upper():
+                    a["region_restricted"] = True
+                wake_str = self.format_cooldown_wake(until, now)
+                tag = "周额度冷却" if is_weekly else ("额度冷却" if mode == "quota" else "超时冷却")
                 a["ok"] = True
                 if mode == "quota7d":
                     wake_full = time.strftime("%d %b %H:%M", time.localtime(until))
@@ -387,6 +532,9 @@ class Store:
                     a["video_quota_streak"] = 0
                     a["video_quota7d_streak"] = 0
                     a["video_timeout_streak"] = 0
+                    a["region_restricted"] = False
+                    a.pop("region_blocked_at", None)
+                    a.pop("region_blocked_reason", None)
                     a["video_cooldown_cleared_at"] = now
                     if (a.get("note") or "").startswith("⏳ 视频"):
                         a["note"] = "已手动解除视频冷却"
@@ -462,6 +610,7 @@ class Store:
     def pick_account(self, preferred_id: str | None = None, rotate: bool = True,
                      force_rotate: bool = False, exclude_id: str | None = None,
                      exclude_ids: set[str] | list[str] | None = None,
+                     avoid_proxies: set[str] | list[str] | None = None,
                      record_use: bool = True, kind: str | None = None,
                      owner_id: int | None = None,
                      include_unowned: bool = True) -> dict | None:
@@ -488,10 +637,24 @@ class Store:
 
             is_video = (kind == "video")
             if is_video:
-                ready = [a for a in live if a.get("ok") is not False and (a.get("video_cooldown_until") or 0) <= now]
+                ready = [a for a in live
+                         if a.get("ok") is not False
+                         and not self.is_region_blocked(a)
+                         and (a.get("video_cooldown_until") or 0) <= now]
                 if not ready:
                     return None
                 candidates = ready
+                if preferred_id:
+                    # Kunci akun per storyboard: pakai akun yang sama selama masih sehat/tidak cooldown.
+                    for a in candidates:
+                        if a["id"] == preferred_id:
+                            self._sticky_id = preferred_id
+                            self._sticky_count = 1
+                            if record_use:
+                                a["last_used"] = now
+                                a["use_count"] = a.get("use_count", 0) + 1
+                                _write(self.cfg.accounts_file, self.accounts)
+                            return a
             else:
                 if preferred_id and not rotate and not force_rotate:
                     for a in live:
@@ -506,26 +669,23 @@ class Store:
                 healthy = [a for a in live if a.get("ok") is not False]
                 candidates = healthy if healthy else live
 
-            if is_video and preferred_id:
-                # Kunci akun per storyboard: pakai akun yang sama selama
-                # masih sehat/tidak cooldown; kalau tidak, jatuh ke rotasi.
-                for a in candidates:
-                    if a["id"] == preferred_id:
-                        self._sticky_id = preferred_id
-                        self._sticky_count = 1
-                        if record_use:
-                            a["last_used"] = now
-                            a["use_count"] = a.get("use_count", 0) + 1
-                            _write(self.cfg.accounts_file, self.accounts)
-                        return a
+            avoid_p = set(avoid_proxies or ())
             if is_video:
                 candidates.sort(key=lambda a: (
-                    len(self._prune_video_ts(a, now)),
+                    bool(a.get("region_restricted"))
+                    or "REGION_RESTRICTED" in str(a.get("video_cooldown_reason") or "").upper()
+                    or "REGION_RESTRICTED" in str(a.get("note") or "").upper(),
+                    1 if (avoid_p and self._account_proxy_key(a) in avoid_p) else 0,
                     a.get("last_used") or 0.0,
+                    len(self._prune_video_ts(a, now)),
                     a.get("use_count") or 0,
                 ))
             else:
-                candidates.sort(key=lambda a: (a.get("last_used") or 0.0, a.get("use_count") or 0))
+                candidates.sort(key=lambda a: (
+                    1 if (avoid_p and self._account_proxy_key(a) in avoid_p) else 0,
+                    a.get("last_used") or 0.0,
+                    a.get("use_count") or 0,
+                ))
 
             acc = candidates[0]
             self._sticky_id = acc["id"]
@@ -550,7 +710,11 @@ class Store:
                         a["expires_at"] = account_expiry(
                             a.get("cookies_exp"), a.get("expiry_anchor") or a.get("created_at"))
                     if note:
-                        a["note"] = note[:300]
+                        if not (
+                            a.get("region_restricted")
+                            or "REGION_RESTRICTED" in str(a.get("note") or "").upper()
+                        ):
+                            a["note"] = note[:300]
                     a["checked_at"] = now_ts
             _write(self.cfg.accounts_file, self.accounts)
 
@@ -559,6 +723,8 @@ class Store:
             for a in self.accounts:
                 if a["id"] == aid:
                     a["ok"] = ok
+                    if "REGION_RESTRICTED" in (note or "").upper():
+                        a["region_restricted"] = True
                     a["note"] = note[:300]
                     a["checked_at"] = int(time.time())
             _write(self.cfg.accounts_file, self.accounts)
