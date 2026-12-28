@@ -1187,3 +1187,47 @@ def merge_episodes_ffmpeg(
         progress_cb=progress_cb,
     )
     return out_path, count
+
+
+def extract_pdf_text(raw_bytes: bytes) -> str:
+    """Ekstrak teks UTF-8 dari file PDF (menggunakan pdftotext / fallback Python)."""
+    if not raw_bytes:
+        raise ValueError("File PDF kosong.")
+    text = ""
+    if shutil.which("pdftotext"):
+        tmp_dir = tempfile.mkdtemp(prefix="sb_pdf_")
+        pdf_path = os.path.join(tmp_dir, "doc.pdf")
+        try:
+            with open(pdf_path, "wb") as f:
+                f.write(raw_bytes)
+            proc = subprocess.run(
+                ["pdftotext", "-enc", "UTF-8", pdf_path, "-"],
+                capture_output=True,
+                timeout=30,
+                check=False,
+            )
+            if proc.returncode == 0:
+                text = (proc.stdout or b"").decode("utf-8", errors="replace")
+            else:
+                err_msg = (proc.stderr or b"").decode("utf-8", errors="replace").strip()
+                raise RuntimeError(f"Gagal membaca PDF ({err_msg[:200] or 'format PDF tidak valid'}).")
+        finally:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+    else:
+        for mod_name in ("pypdf", "PyPDF2"):
+            try:
+                mod = __import__(mod_name)
+                import io
+                reader = mod.PdfReader(io.BytesIO(raw_bytes))
+                text = "\n\n".join((p.extract_text() or "") for p in reader.pages)
+                break
+            except ImportError:
+                continue
+        else:
+            raise RuntimeError("Pembaca PDF (pdftotext/pypdf) belum tersedia di server.")
+
+    cleaned = text.replace("\x0c", "\n").replace("\r\n", "\n").replace("\r", "\n")
+    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned).strip()
+    if not cleaned:
+        raise RuntimeError("File PDF tidak memiliki teks yang bisa diekstrak (kemungkinan berisi gambar hasil scan).")
+    return cleaned

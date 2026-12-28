@@ -2376,7 +2376,7 @@ def _sb_ai_panel_content(chat_id: int) -> tuple[str, dict]:
         f"• Gaya Visual: <b>{style_lbl}</b>\n"
         f"• Jenis Video: <b>{html.escape(o.get('video_style') or 'Bebas — AI menentukan')}</b>\n"
         f"• Genre Cerita: <b>{html.escape(o.get('genre') or 'Bebas — AI menentukan')}</b>\n\n"
-        "Pilih pengaturan di bawah, lalu kirimkan <b>ide / premis cerita</b> atau <b>file <code>.txt</code> bebas</b> (boleh sertakan <b>foto karakter</b> di pesan yang sama):"
+        "Pilih pengaturan di bawah, lalu kirimkan <b>ide / premis cerita</b> atau <b>file <code>.txt</code> / <code>.md</code> / <code>.pdf</code> bebas</b> (boleh sertakan <b>foto karakter</b> di pesan yang sama):"
     )
     markup = {
         "inline_keyboard": [
@@ -2403,7 +2403,7 @@ def _sb_manual_panel_content(chat_id: int) -> tuple[str, dict]:
     text = (
         "✍️ <b>Buat Storyboard Manual</b>\n\n"
         f"• Durasi Default: <b>{o['duration']}d</b> | Rasio Default: <b>{o['aspect_ratio']}</b> | Gaya: <b>{style_lbl}</b>\n\n"
-        "Anda bisa kirim <b>teks langsung</b> atau kirim <b>file <code>.txt</code></b> (bebas panjang episode):\n"
+        "Anda bisa kirim <b>teks langsung</b> atau kirim <b>file <code>.txt</code> / <code>.md</code> / <code>.pdf</code></b> (bebas panjang episode):\n"
         "1) <b>Skrip lengkap per blok</b> (<code>EPISODE 1: Judul</code>, <code>CHARACTERS:</code>, <code>Shot 1...</code> — gaya 2D/rasio/durasi otomatis terbaca), atau\n"
         "2) <b>Daftar singkat per baris</b>:\n"
         "<code>Petualangan Kucing\nGaya: 2D cartoon animation\n1. Kucing menemukan peta\n2. Kucing menyeberangi jembatan</code>"
@@ -2425,7 +2425,7 @@ def handle_sb_menu(chat_id: int, msg_id: int | None = None, edit_msg_id: int | N
         {"text": "✍️ Tulis Manual", "callback_data": "act:sb_new_manual"},
     ])
     rows.append([
-        {"text": "📄 Analisa File TXT (AI)", "callback_data": "act:sb_txt_ai"},
+        {"text": "📄 Analisa TXT/PDF (AI)", "callback_data": "act:sb_txt_ai"},
     ])
     rows.append([{"text": "🏠 Menu Utama", "callback_data": "act:menu"}])
     text = (
@@ -4254,9 +4254,9 @@ def _dispatch_callback(chat_id: int, msg_id: int | None, data: str):
         PENDING_ACTION[chat_id] = "sb_txt_ai"
         o = _sb_opts_for(chat_id)
         txt = (
-            "📄 <b>Analisa File TXT Storyboard dengan AI</b>\n\n"
+            "📄 <b>Analisa File TXT / MD / PDF Storyboard dengan AI</b>\n\n"
             f"• Format Default: <b>{o['duration']}d</b> | <b>{o['aspect_ratio']}</b>\n"
-            "Kirimkan <b>file <code>.txt</code> / <code>.md</code></b> (atau tempel teks naskah/cerita bebas), "
+            "Kirimkan <b>file <code>.txt</code> / <code>.md</code> / <code>.pdf</code></b> (atau tempel teks naskah/cerita bebas), "
             "lalu AI akan memecahnya otomatis menjadi storyboard serial yang siap dirender (maks 30 episode)."
         )
         edit_text(chat_id, msg_id, txt, reply_markup={"inline_keyboard": [[{"text": "❌ Batal", "callback_data": "act:sb_menu"}]]}, parse_mode="HTML")
@@ -4856,22 +4856,29 @@ def _dispatch_message(msg: dict, chat_id: int, user_id: int | None, msg_id: int 
     if doc and not audio_obj:
         fn_low = (doc.get("file_name") or "").lower()
         mime_low = (doc.get("mime_type") or "").lower()
-        if fn_low.endswith((".txt", ".md")) or mime_low.startswith("text/"):
-            if int(doc.get("file_size") or 0) > 1024 * 1024:
-                send_text(chat_id, "❌ Ukuran file teks terlalu besar (maksimal 1 MB).", reply_to=msg_id)
+        is_pdf = fn_low.endswith(".pdf") or mime_low == "application/pdf"
+        is_txt = fn_low.endswith((".txt", ".md")) or mime_low.startswith("text/")
+        if is_pdf or is_txt:
+            max_bytes = (10 * 1024 * 1024) if is_pdf else (1024 * 1024)
+            if int(doc.get("file_size") or 0) > max_bytes:
+                limit_lbl = "10 MB" if is_pdf else "1 MB"
+                send_text(chat_id, f"❌ Ukuran file terlalu besar (maksimal {limit_lbl}).", reply_to=msg_id)
                 return
             try:
-                _, raw_txt_bytes = _download_tg_file_bytes(doc["file_id"])
-                try:
-                    doc_text = raw_txt_bytes.decode("utf-8-sig")
-                except UnicodeDecodeError:
-                    doc_text = raw_txt_bytes.decode("latin-1", errors="replace")
-                doc_text = doc_text.strip()
+                _, raw_doc_bytes = _download_tg_file_bytes(doc["file_id"])
+                if is_pdf:
+                    doc_text = storyboard.extract_pdf_text(raw_doc_bytes)
+                else:
+                    try:
+                        doc_text = raw_doc_bytes.decode("utf-8-sig")
+                    except UnicodeDecodeError:
+                        doc_text = raw_doc_bytes.decode("latin-1", errors="replace")
+                    doc_text = doc_text.strip()
                 if doc_text:
                     text = f"{text}\n{doc_text}".strip() if text else doc_text
                     from_txt_doc = True
             except Exception as exc:
-                send_text(chat_id, f"❌ Gagal membaca file teks dari Telegram: {exc}", reply_to=msg_id)
+                send_text(chat_id, f"❌ Gagal membaca file dari Telegram: {exc}", reply_to=msg_id)
                 return
 
     # Shortcut dari tombol Reply Keyboard bawah
@@ -5071,7 +5078,7 @@ def _dispatch_message(msg: dict, chat_id: int, user_id: int | None, msg_id: int 
             return
     if pending in ("sb_new_ai", "sb_txt_ai") and (text or image_url):
         if not text:
-            send_text(chat_id, "❌ Tuliskan premis/ide cerita serialnya atau kirim file .txt (boleh sambil kirim foto karakter).", reply_to=msg_id)
+            send_text(chat_id, "❌ Tuliskan premis/ide cerita serialnya atau kirim file .txt/.md/.pdf (boleh sambil kirim foto karakter).", reply_to=msg_id)
             return
         o = _sb_opts_for(chat_id)
         use_txt_ai = (pending == "sb_txt_ai") or from_txt_doc

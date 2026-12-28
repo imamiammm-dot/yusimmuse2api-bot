@@ -74,9 +74,38 @@ def test_analyze_txt_truncate():
     assert len(sb["source_text"]) == storyboard.MAX_TXT_ANALYZE_CHARS
 
 
+def _minimal_pdf(text: str) -> bytes:
+    stream = f"BT /F1 12 Tf 72 720 Td ({text}) Tj ET".encode("latin-1")
+    objs = [
+        b"1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n",
+        b"2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n",
+        b"3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >> endobj\n",
+        f"4 0 obj << /Length {len(stream)} >>\nstream\n".encode("ascii") + stream + b"\nendstream endobj\n",
+        b"5 0 obj << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> endobj\n",
+    ]
+    out = bytearray(b"%PDF-1.4\n")
+    offsets = []
+    for obj in objs:
+        offsets.append(len(out))
+        out.extend(obj)
+    xref = len(out)
+    out.extend(f"xref\n0 {len(objs) + 1}\n0000000000 65535 f \n".encode("ascii"))
+    for off in offsets:
+        out.extend(f"{off:010d} 00000 n \n".encode("ascii"))
+    out.extend(f"trailer << /Size {len(objs) + 1} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n".encode("ascii"))
+    return bytes(out)
+
+
+def test_extract_pdf_text():
+    pdf_bytes = _minimal_pdf("EPISODE 1: Kucing Pasar Malam")
+    extracted = storyboard.extract_pdf_text(pdf_bytes)
+    assert "EPISODE 1: Kucing Pasar Malam" in extracted, repr(extracted)
+
+
 if __name__ == "__main__":
     test_analyze_txt_ok()
     test_analyze_txt_retry_repair()
     test_analyze_txt_gagal_total()
     test_analyze_txt_truncate()
-    print("OK 4 tes analisa TXT storyboard")
+    test_extract_pdf_text()
+    print("OK 5 tes analisa TXT/PDF storyboard")
