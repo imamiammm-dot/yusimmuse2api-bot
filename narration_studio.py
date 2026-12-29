@@ -601,16 +601,20 @@ def build_segment_payload(proj: dict, seg_num: int) -> dict:
         "duration": dur,
         "aspect_ratio": proj.get("aspect_ratio") or "9:16",
     }
-    imgs = (auto_refs + ref_imgs)[:4]
+    imgs = (ref_imgs + auto_refs)[:4]
     if imgs:
         payload["images"] = imgs
+        refs_tok = ", ".join(f"@Image{i}" for i in range(1, len(imgs) + 1))
         if auto_refs:
             parts.append(
-                "Gambar referensi adalah frame segmen sebelumnya dari proyek ini: "
-                "pertahankan persis wajah, pakaian, dan gaya visual seperti di @Image1"
+                f"Gunakan {refs_tok} HANYA sebagai referensi wajah, pakaian, dan gaya visual dari segmen sebelumnya "
+                "— JANGAN jadikan frame awal detik ke-0 dan JANGAN ulangi latar lama; buat adegan baru sesuai prompt"
             )
         else:
-            parts.append("Pertahankan konsistensi karakter & visual sesuai @Image1")
+            parts.append(
+                f"Gunakan {refs_tok} HANYA sebagai referensi konsistensi karakter & gaya visual "
+                "— JANGAN jadikan frame awal detik ke-0"
+            )
     if proj.get("pinned_account_id"):
         payload["preferred_account_id"] = proj["pinned_account_id"]
     payload["prompt"] = ". ".join(parts)

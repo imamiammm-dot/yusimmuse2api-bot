@@ -2460,6 +2460,7 @@ def _sb_meta_panel(chat_id: int, sb_id: str) -> tuple[str, dict]:
         vs_row,
         pres_row1,
         pres_row2,
+        [{"text": f"🖼 Ref Otomatis Ep: {'ON' if sb.get('auto_ref', True) else 'OFF'}", "callback_data": f"sb_autoref:{sb_id}"}],
         [{"text": "✏️ Edit Teks Gaya & Karakter", "callback_data": f"sb_edit_meta:{sb_id}"}],
     ]
     if sb.get("pinned_account_id"):
@@ -2470,6 +2471,7 @@ def _sb_meta_panel(chat_id: int, sb_id: str) -> tuple[str, dict]:
         f"• Preset Gaya Visual: <b>{style_lbl}</b>\n"
         f"• Jenis Video: <b>{html.escape(str(sb.get('video_style') or 'Bebas'))}</b>\n"
         f"• Genre Cerita: <b>{html.escape(str(sb.get('genre') or 'Bebas'))}</b>\n"
+        f"• Ref Otomatis antar Episode: <b>{'ON' if sb.get('auto_ref', True) else 'OFF (Teks Murni)'}</b>\n"
         f"• Akun Terkunci: <code>{html.escape(str(sb.get('pinned_account_id') or '- (Otomatis saat render)'))}</code>\n"
         f"• Deskripsi Gaya: <i>{html.escape(str(sb.get('style') or '-')[:180])}</i>\n"
         f"• Karakter: <i>{html.escape(str(sb.get('characters') or '-')[:180])}</i>"
@@ -4235,12 +4237,16 @@ def _dispatch_callback(chat_id: int, msg_id: int | None, data: str):
             o["aspect_ratio"] = val
         elif key == "vstyle":
             o["visual_style"] = val
+            if o.get("video_style") and storyboard.detect_visual_style_key(o["video_style"]) != val:
+                o["video_style"] = ""
         elif key == "style":
             cur = o.get("video_style") or ""
-            o["video_style"] = _SB_VIDEO_STYLES[
+            nxt_style = _SB_VIDEO_STYLES[
                 (_SB_VIDEO_STYLES.index(cur) + 1) % len(_SB_VIDEO_STYLES)
                 if cur in _SB_VIDEO_STYLES else 1
             ]
+            o["video_style"] = nxt_style
+            o["visual_style"] = storyboard.detect_visual_style_key(nxt_style) if nxt_style else ""
         elif key == "genre":
             cur = o.get("genre") or ""
             o["genre"] = _SB_GENRES[
@@ -4327,10 +4333,12 @@ def _dispatch_callback(chat_id: int, msg_id: int | None, data: str):
         sb = storyboard.get_storyboard(sb_id)
         if sb and _can_access_owned(sb, chat_id):
             cur = sb.get("video_style") or ""
-            sb["video_style"] = _SB_VIDEO_STYLES[
+            nxt_style = _SB_VIDEO_STYLES[
                 (_SB_VIDEO_STYLES.index(cur) + 1) % len(_SB_VIDEO_STYLES)
                 if cur in _SB_VIDEO_STYLES else 1
             ]
+            sb["video_style"] = nxt_style
+            sb["visual_style"] = storyboard.detect_visual_style_key(nxt_style) if nxt_style else ""
             storyboard.save_storyboard(sb)
             txt, markup = _sb_meta_panel(chat_id, sb_id)
             edit_text(chat_id, msg_id, txt, reply_markup=markup, parse_mode="HTML")
@@ -4351,8 +4359,18 @@ def _dispatch_callback(chat_id: int, msg_id: int | None, data: str):
         sb = storyboard.get_storyboard(sb_id)
         if sb and _can_access_owned(sb, chat_id):
             sb["visual_style"] = vkey
+            if sb.get("video_style") and storyboard.detect_visual_style_key(sb["video_style"]) != vkey:
+                sb["video_style"] = ""
             if vkey and vkey in _VIDEO_STYLE_MAP:
                 sb["style"] = _VIDEO_STYLE_MAP[vkey][1]
+            storyboard.save_storyboard(sb)
+            txt, markup = _sb_meta_panel(chat_id, sb_id)
+            edit_text(chat_id, msg_id, txt, reply_markup=markup, parse_mode="HTML")
+    elif data.startswith("sb_autoref:"):
+        sb_id = data.split(":", 1)[1]
+        sb = storyboard.get_storyboard(sb_id)
+        if sb and _can_access_owned(sb, chat_id):
+            sb["auto_ref"] = not bool(sb.get("auto_ref", True))
             storyboard.save_storyboard(sb)
             txt, markup = _sb_meta_panel(chat_id, sb_id)
             edit_text(chat_id, msg_id, txt, reply_markup=markup, parse_mode="HTML")

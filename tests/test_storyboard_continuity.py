@@ -50,4 +50,18 @@ with tempfile.TemporaryDirectory() as home:
                    "Bima menemukan kucing", "Halo kucing"):
         assert needle in payload["prompt"], needle
     print("PASS: paket kontinuitas lengkap ikut terkirim ke akun mana pun")
+
+    # Non-first-frame check: auto_refs / ref_images di mode 'new' wajib pakai @Image1
+    # agar build_video_prompt tidak memaksa frame awal detik ke-0.
+    ref_jpg = os.path.join(home, "char.jpg")
+    with open(ref_jpg, "wb") as f:
+        f.write(b"\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00\xff\xd9")
+    sb_ref = dict(sb, ref_images=[ref_jpg], visual_style="3d", video_style="Film sinematik realistis")
+    p2 = storyboard.build_episode_payload(sb_ref, 2)
+    assert "@Image1" in p2["prompt"], p2["prompt"]
+    assert "photorealistic" in p2["prompt"].lower() and "3d cgi" not in p2["prompt"].lower(), p2["prompt"]
+    api_prompt = app.build_video_prompt(app.VideoRequest(**p2))
+    assert "JANGAN paksa referensi menjadi frame awal" in api_prompt, api_prompt
+    assert "sebagai frame pertama" not in api_prompt, api_prompt
+    print("PASS: mode new pakai @Image1 (tidak mengunci first frame) & video_style realistis sinkron")
 print("ALL PASS")

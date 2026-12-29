@@ -590,9 +590,13 @@ def generate_storyboard_via_muse(
     """Minta Muse AI menyusun storyboard serial terstruktur dalam bahasa Indonesia."""
     num_episodes = max(2, min(12, int(num_episodes or 4)))
     duration = max(4, min(30, int(duration or 10)))
-    resolved_vstyle = (visual_style or "").strip().lower() or detect_visual_style_key(
-        f"{video_style} {style_custom} {premise}"
-    )
+    if video_style.strip():
+        # Pilihan jenis video eksplisit menggantikan preset lama agar tidak bentrok (mis. 3D vs Realistis).
+        resolved_vstyle = detect_visual_style_key(f"{video_style} {style_custom}")
+    else:
+        resolved_vstyle = (visual_style or "").strip().lower() or detect_visual_style_key(
+            f"{style_custom} {premise}"
+        )
     style_hint = _VIDEO_STYLE_MAP.get(resolved_vstyle, ("", "", ""))[1]
     arahan = []
     if video_style.strip():
@@ -744,9 +748,12 @@ def analyze_txt_storyboard(
     source_text = (text or "").strip()
     truncated = len(source_text) > MAX_TXT_ANALYZE_CHARS
     analyze_text = source_text[:MAX_TXT_ANALYZE_CHARS]
-    resolved_vstyle = (visual_style or "").strip().lower() or detect_visual_style_key(
-        f"{video_style} {analyze_text[:1000]}"
-    )
+    if video_style.strip():
+        resolved_vstyle = detect_visual_style_key(video_style)
+    else:
+        resolved_vstyle = (visual_style or "").strip().lower() or detect_visual_style_key(
+            analyze_text[:1000]
+        )
     style_hint = _VIDEO_STYLE_MAP.get(resolved_vstyle, ("", "", ""))[1]
 
     sys_prompt = (
@@ -1078,29 +1085,41 @@ def build_episode_payload(sb: dict, ep_num: int, transition_override: str | None
                 ctx_parts.append("Gunakan @Image1 sebagai frame awal dan pertahankan identitas karakter dari gambar referensi")
     else:
         auto_refs: list[str] = []
-        done_eps = [
-            e for e in episodes
-            if e.get("num", 0) < ep_num and e.get("media_filename")
-        ]
-        for src_ep, at in ((done_eps[0], 1.0) if done_eps else (None, 0), (prev_ep, 1.0)):
-            if not src_ep or not src_ep.get("media_filename"):
-                continue
-            fpath = os.path.join(CFG.media_dir, src_ep["media_filename"])
-            if os.path.isfile(fpath):
-                frame = _extract_frame_data_url(fpath, at)
-                if frame and frame not in auto_refs:
-                    auto_refs.append(frame)
-        imgs = (auto_refs + ref_imgs)[:4]
+        if sb.get("auto_ref", True):
+            done_eps = [
+                e for e in episodes
+                if e.get("num", 0) < ep_num and e.get("media_filename")
+            ]
+            # Prioritaskan frame episode sebelumnya agar alur berevolusi wajar, lalu Ep 1 bila berbeda.
+            for src_ep, at in ((prev_ep, 1.0), (done_eps[0], 1.0) if done_eps else (None, 0)):
+                if not src_ep or not src_ep.get("media_filename"):
+                    continue
+                fpath = os.path.join(CFG.media_dir, src_ep["media_filename"])
+                if os.path.isfile(fpath):
+                    frame = _extract_frame_data_url(fpath, at)
+                    if frame and frame not in auto_refs:
+                        auto_refs.append(frame)
+        # Taruh foto karakter unggahan pengguna terlebih dahulu, baru frame otomatis.
+        imgs = (ref_imgs + auto_refs)[:4]
         if imgs:
             payload["images"] = imgs
-            if auto_refs:
+            refs_tok = ", ".join(f"@Image{i}" for i in range(1, len(imgs) + 1))
+            if auto_refs and not ref_imgs:
                 ctx_parts.append(
-                    "Gambar referensi adalah frame episode sebelumnya dari serial "
-                    "ini: pertahankan persis wajah, rambut, pakaian, dan gaya "
-                    "visual tokoh seperti di gambar referensi, jangan ganti orang"
+                    f"Gunakan {refs_tok} (cuplikan episode sebelumnya) HANYA sebagai referensi wajah, "
+                    f"pakaian tokoh, dan gaya visual — JANGAN jadikan frame awal detik ke-0 dan JANGAN "
+                    f"ulangi latar/komposisi lama; buat adegan baru sesuai deskripsi Episode {ep_num}"
+                )
+            elif auto_refs and ref_imgs:
+                ctx_parts.append(
+                    f"Gunakan {refs_tok} HANYA sebagai referensi konsistensi wajah, pakaian tokoh, dan gaya visual "
+                    f"— JANGAN jadikan frame awal detik ke-0; buat adegan baru sesuai deskripsi Episode {ep_num}"
                 )
             else:
-                ctx_parts.append("Pertahankan konsistensi karakter & visual sesuai @Image1")
+                ctx_parts.append(
+                    f"Gunakan {refs_tok} HANYA sebagai referensi konsistensi karakter & gaya visual "
+                    "— JANGAN jadikan frame awal detik ke-0 karena ini adegan baru"
+                )
 
     if sb.get("pinned_account_id"):
         payload["preferred_account_id"] = sb["pinned_account_id"]
@@ -1108,8 +1127,15 @@ def build_episode_payload(sb: dict, ep_num: int, transition_override: str | None
     if str(ep.get("dialog") or "").strip():
         ctx_parts.append(f"Dialog/narasi yang diucapkan: {str(ep['dialog']).strip()}")
     raw_prompt = ". ".join(ctx_parts)
+    vstyle = sb.get("visual_style") or ""
+    if sb.get("video_style"):
+        vs_from_type = detect_visual_style_key(str(sb["video_style"]))
+        if vs_from_type:
+            vstyle = vs_from_type
+        elif vstyle and detect_visual_style_key(str(sb.get("style") or "")) == "":
+            vstyle = ""
     _, styled_prompt, style_extra = resolve_visual_style(
-        sb.get("visual_style") or "",
+        vstyle,
         raw_prompt,
         style_hint=str(sb.get("style") or ""),
     )
