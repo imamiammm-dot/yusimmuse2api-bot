@@ -2346,7 +2346,8 @@ def _sb_style_rows(prefix: str, active_key: str) -> list[list[dict]]:
 
 
 _SB_VIDEO_STYLES = [
-    "", "Film sinematik realistis", "Live action drama TV",
+    "", "Story telling narasi (suara pencerita + visual ilustrasi)",
+    "Film sinematik realistis", "Live action drama TV",
     "Animasi 3D", "Anime Jepang", "Kartun 2D",
     "Stop motion / claymation", "Motion comic / komik bergerak",
     "Dokumenter", "Vlog POV", "Found footage horor",
