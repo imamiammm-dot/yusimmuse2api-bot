@@ -1588,6 +1588,7 @@ def _is_region_restricted_error(exc: BaseException | None) -> bool:
 
 _VIDEO_QUOTA_7D_RE = re.compile(
     r"(?:batas|limit|kuota)[^\n]{0,60}(?:7\s*hari|mingguan|seminggu)[^\n]{0,60}(?:tercapai|habis|penuh|terlewati)|"
+    r"(?:mencapai|melampaui|melewati|kehabisan)\s+(?:batas|limit|kuota)[^\n]{0,40}(?:7\s*hari|mingguan|seminggu)|"
     r"(?:7\s*hari|mingguan)[^\n]{0,60}(?:batas|limit|kuota)[^\n]{0,40}(?:tercapai|habis|penuh)|"
     r"(?:7[-\s]*day|weekly)\s*(?:video\s*)?(?:quota|limit|allowance)\s*(?:is\s*|has\s+been\s*)?(?:exhausted|reached|used\s*up|exceeded)|"
     r"7\s*天[^\n]{0,30}(?:额度|限额|上限)[^\n]{0,20}(?:耗尽|用完|达到|已满)",

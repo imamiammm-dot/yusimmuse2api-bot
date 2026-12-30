@@ -24,6 +24,7 @@ with tempfile.TemporaryDirectory() as home:
         "Kuota video mingguan sudah habis, coba lagi minggu depan.",
         "Your 7-day video limit has been reached.",
         "Weekly video quota exhausted.",
+        "Muse: Anda telah mencapai batas pembuatan video mingguan. Tingkatkan sekarang untuk membuat lebih banyak video.",
     )
     for text in texts:
         assert app._is_video_quota_7d_error(Exception(text)), text
@@ -32,6 +33,15 @@ with tempfile.TemporaryDirectory() as home:
                  "rolling 24h video quota is exhausted"):
         assert not app._is_video_quota_7d_error(Exception(text)), text
     print("PASS: deteksi batas 7 hari (ID/EN) tanpa false positive")
+
+    long_pending = (
+        "Siap, Episode 2 “Dua Penguasa Muara” sedang dibuat sebagai adegan baru: "
+        + "muara bakau masa lalu di bawah bulan purnama, Sura masuk dari laut, " * 12
+    )
+    assert len(long_pending) > 500
+    assert app.MuseEngine._media_status_pending(long_pending) is True
+    assert app.MuseEngine._media_refusal_text(long_pending, "video") == ""
+    print("PASS: balasan pending panjang 'Siap, ... sedang dibuat' dikenali & tidak jadi refusal")
 
     a1 = app.store.add_account({"hatch_sess": "one"}, "satu")
     a2 = app.store.add_account({"hatch_sess": "two"}, "dua")

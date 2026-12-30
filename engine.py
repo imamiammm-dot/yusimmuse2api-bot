@@ -1677,6 +1677,7 @@ class MuseEngine:
         stable_src, stable_n = "", 0
         last_txt, txt_stable = "", 0
         claim_txt, claim_since = "", 0.0
+        pending_txt, pending_since = "", 0.0
         refusal_last, refusal_stable = "", 0
         quota_last, quota_stable = "", 0
         seen_stop = False
@@ -1833,6 +1834,7 @@ class MuseEngine:
                         option_txt, option_stable = "", 0
                         last_txt, txt_stable = "", 0
                         claim_txt, claim_since = "", 0.0
+                        pending_txt, pending_since = "", 0.0
                         refusal_last, refusal_stable = "", 0
                         log.info("【视频通道】助手只回了文字并给出通道选项，已自动点击: %s", clicked)
             else:
@@ -1889,6 +1891,7 @@ class MuseEngine:
                     claim_txt, claim_since = "", 0.0
                     is_media_report = self._media_status_pending(cur_txt)
                     if not is_media_report:
+                        pending_txt, pending_since = "", 0.0
                         if cur_txt == last_txt:
                             txt_stable += 1
                         else:
@@ -1913,10 +1916,19 @@ class MuseEngine:
                                 f"模型未生成媒体，仅返回文本: {clean}")
                     else:
                         txt_stable = 0
+                        if cur_txt == pending_txt:
+                            if pending_since and time.time() - pending_since >= self._PENDING_CLAIM_GRACE_SEC:
+                                clean = self._clean_model_text(cur_txt)
+                                raise MuseGenerationError(
+                                    f"Model mengklaim sedang membuat media tapi >{int(self._PENDING_CLAIM_GRACE_SEC)}s tidak ada kartu video/proses, ganti akun: {clean}"
+                                )
+                        else:
+                            pending_txt, pending_since = cur_txt, time.time()
             else:
                 txt_stable = 0
                 quota_last, quota_stable = "", 0
                 claim_txt, claim_since = "", 0.0
+                pending_txt, pending_since = "", 0.0
 
             # Muse accepted the click but never created a thread. Requiring a completed
             # Stop-button lifecycle, an idle page, no messages/attachments and /thread/new
@@ -2086,6 +2098,7 @@ class MuseEngine:
         r"(?:已(?:经)?(?:耗尽|用完|用尽|达(?:到)?(?:了)?上限)|耗尽|用尽)|"
         r"已(?:经)?达(?:到)?(?:了)?(?:本周|每周|滚动\s*7\s*天)(?:的)?(?:视频|媒体)(?:生成)?(?:次数|额度)?(?:上限|限额)|"
         r"(?:batas|limit|kuota)[^。！？!?\n]{0,40}(?:7\s*hari|mingguan|seminggu)[^。！？!?\n]{0,40}(?:tercapai|habis|penuh|terlewati|dibatasi)|"
+        r"(?:mencapai|melampaui|melewati|kehabisan)\s+(?:batas|limit|kuota)[^。！？!?\n]{0,40}(?:7\s*hari|mingguan|seminggu)|"
         r"(?:7\s*hari|mingguan)[^。！？!?\n]{0,40}(?:batas|limit|kuota)[^。！？!?\n]{0,30}(?:tercapai|habis|penuh)|"
         r"\b(?:kuota|batas)\s*(?:mingguan|7\s*hari)\b[^.\n]{0,40}\b(?:habis|tercapai|penuh|terlewati)\b",
         re.I,
@@ -2102,6 +2115,7 @@ class MuseEngine:
         r"(?:video|media|generation|token)\s+limit\s*(?:is\s*|has\s*been\s*)?(?:exhausted|exceeded|reached|depleted|used\s*up)|"
         r"\b(?:video|media|image)_(?:daily|weekly)_budget_exhausted\b|"
         r"out\s*of\s*(?:credits?|quota)|\btoken limit (?:reached|exceeded)\b|"
+        r"(?:mencapai|melampaui|melewati|kehabisan)\s+(?:batas|limit|kuota)\s+(?:pembuatan\s+)?(?:video|media|harian|mingguan|24\s*jam|7\s*hari)|"
         r"(?:kuota|batas|kredit|limit)\s*(?:video|harian|mingguan|24\s*jam|7\s*hari)?\s*(?:sudah\s*)?(?:habis|tercapai|penuh|terlewati))",
         re.I,
     )
@@ -2118,6 +2132,7 @@ class MuseEngine:
         return bool(cls._QUOTA_EXHAUSTED_WEEKLY_RE.search(clean) or cls._QUOTA_EXHAUSTED_RE.search(clean))
 
     _COMPLETION_CLAIM_GRACE_SEC = 30.0
+    _PENDING_CLAIM_GRACE_SEC = 45.0
     _MEDIA_NEGATED_RE = re.compile(
         r"[?？]\s*$|(?:生成|撰写|制作)(?:了)?(?:视频|图片|图像)?(?:提示词|文案|脚本|清单|计划|标题)|"
         r"\b(?:generating|creating)\s+(?:(?:a|the|your|video|image)\s+){0,3}(?:prompt|script|plan|outline)\b|"
@@ -2186,7 +2201,8 @@ class MuseEngine:
         if cls._MEDIA_NEGATED_RE.search(clean):
             return False
         # Pengakuan singkat/menengah (Indonesia/Inggris/Mandarin) bahwa proses pembuatan sedang dijalankan
-        if len(clean) <= 500 and re.search(
+        head = clean[:500]
+        if re.search(
                 r"^(?:baik(?:lah)?|oke|ok|okay|siap|tentu|gas|noted|sure|certainly|alright|got\s+it|of\s+course|"
                 r"right\s+away|on\s+it|好的|没问题|收到|明白|行|可以)\b|"
                 r"\b(?:sedang|lagi|mulai|langsung|akan|segera|i['’]ll|i\s+will|i['’]m)\b[^.\n]{0,48}"
@@ -2196,7 +2212,7 @@ class MuseEngine:
                 r"\b(?:ku|aku|saya)\s*(?:buat(?:kan)?|bikin(?:kan)?|proses|render|garap|kerjakan|siapkan|gabung(?:kan)?|satukan|ekspor)\b|"
                 r"sebentar\s+lagi\s+(?:file|video|klip|gambar|hasil)[^\n]{0,40}\b(?:kirim|deliver|send)\b|"
                 r"(?:正在|马上|我来|这就)[^。！？!?\n]{0,20}(?:生成|制作|渲染|处理|做)",
-                clean, re.I):
+                head, re.I):
             return True
         return cls._media_completion_claim(clean)
 
