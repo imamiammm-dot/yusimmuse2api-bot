@@ -15,12 +15,15 @@ client = TestClient(m2a_app.app)
 
 # 1. Host routing: yusim.my.id -> Studio HTML, domain lain -> Admin HTML, /studio -> Studio HTML
 r_yusim = client.get("/", headers={"host": "yusim.my.id"})
-assert r_yusim.status_code == 200 and "Yusim AI Studio" in r_yusim.text
+assert r_yusim.status_code == 200 and "MUSE IMAM" in r_yusim.text
 r_studio = client.get("/studio")
-assert r_studio.status_code == 200 and "Yusim AI Studio" in r_studio.text
+assert r_studio.status_code == 200 and "MUSE IMAM" in r_studio.text
 r_admin = client.get("/admin")
 assert r_admin.status_code == 200 and "muse2api" in r_admin.text
-print("PASS: host routing & HTML serving (/studio, /admin, Host: yusim.my.id)")
+for asset_url in ("/favicon.ico", "/apple-touch-icon.png", "/studio/assets/muse-imam-icon.png", "/studio/assets/favicon-32x32.png"):
+    ra = client.get(asset_url)
+    assert ra.status_code == 200 and len(ra.content) > 100, asset_url
+print("PASS: host routing, MUSE IMAM branding & favicon/logo assets")
 
 # 2. Auth check: public studio mode vs locked admin/v1
 os.environ["MUSE2API_STUDIO_PUBLIC"] = "0"

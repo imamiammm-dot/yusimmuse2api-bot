@@ -3478,6 +3478,33 @@ def studio_page():
     return HTMLResponse(_studio_html(), headers={"Cache-Control": "no-store, no-cache, must-revalidate", "Pragma": "no-cache"})
 
 
+_STUDIO_ASSETS_DIR = os.path.join(BASE_DIR, "web", "assets")
+
+
+def _asset_response(name: str, media_type: str | None = None):
+    if "/" in name or "\\" in name or ".." in name:
+        raise HTTPException(400, "Invalid asset name")
+    p = os.path.join(_STUDIO_ASSETS_DIR, name)
+    if not os.path.isfile(p):
+        raise HTTPException(404, "Asset not found")
+    return FileResponse(p, media_type=media_type, headers={"Cache-Control": "public, max-age=86400"})
+
+
+@app.get("/favicon.ico")
+def favicon_ico():
+    return _asset_response("favicon.ico", "image/x-icon")
+
+
+@app.get("/apple-touch-icon.png")
+def apple_touch_icon():
+    return _asset_response("apple-touch-icon.png", "image/png")
+
+
+@app.get("/studio/assets/{name}")
+def studio_asset(name: str):
+    return _asset_response(name)
+
+
 @app.get("/admin", response_class=HTMLResponse)
 def admin_page():
     return HTMLResponse(_admin_html(), headers={"Cache-Control": "no-store, no-cache, must-revalidate", "Pragma": "no-cache"})
