@@ -22,19 +22,24 @@ r_admin = client.get("/admin")
 assert r_admin.status_code == 200 and "muse2api" in r_admin.text
 print("PASS: host routing & HTML serving (/studio, /admin, Host: yusim.my.id)")
 
-# 2. Auth check + overview + storyboard API
+# 2. Auth check: public studio mode vs locked admin/v1
+os.environ["MUSE2API_STUDIO_PUBLIC"] = "0"
 hdrs = {"x-api-key": CFG.api_key} if CFG.api_key else {}
 if CFG.api_key:
-    r_unauth = client.get("/studio/api/overview")
-    assert r_unauth.status_code == 401
-r_ov = client.get("/studio/api/overview", headers=hdrs)
-assert r_ov.status_code == 200 and "accounts_ok" in r_ov.json() and "media" in r_ov.json()
+    assert client.get("/studio/api/overview").status_code == 401
+    assert client.get("/admin/status").status_code == 401
 
-r_sbs = client.get("/studio/api/storyboards", headers=hdrs)
+os.environ["MUSE2API_STUDIO_PUBLIC"] = "1"
+r_ov_pub = client.get("/studio/api/overview")
+assert r_ov_pub.status_code == 200 and r_ov_pub.json().get("public_studio") is True
+if CFG.api_key:
+    assert client.get("/admin/status").status_code == 401
+
+r_sbs = client.get("/studio/api/storyboards")
 assert r_sbs.status_code == 200 and "storyboards" in r_sbs.json()
-print("PASS: studio auth, overview & storyboards endpoints")
+print("PASS: studio public access works without API key while /admin stays locked")
 
-# 3. Edit Video Pro endpoint (/studio/api/edit-pro) with real clip
+# 3. Edit Video Pro endpoint (/studio/api/edit-pro) with real clip (tanpa x-api-key saat public)
 with tempfile.TemporaryDirectory() as tmp:
     src = os.path.join(tmp, "in.mp4")
     subprocess.run(
@@ -49,7 +54,6 @@ with tempfile.TemporaryDirectory() as tmp:
     with open(src, "rb") as f:
         r_ed = client.post(
             "/studio/api/edit-pro",
-            headers=hdrs,
             files=[("videos", ("in.mp4", f, "video/mp4"))],
             data={"aspect_ratio": "9:16", "speed": "1.0", "color_grade": "auto", "watermark": "@yusim"},
         )

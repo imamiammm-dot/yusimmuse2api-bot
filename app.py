@@ -451,6 +451,17 @@ def auth(authorization: str | None = Header(default=None),
     return True
 
 
+def _is_studio_public() -> bool:
+    return os.environ.get("MUSE2API_STUDIO_PUBLIC", "0").strip().lower() in ("1", "true", "yes", "on")
+
+
+def studio_auth(authorization: str | None = Header(default=None),
+                x_api_key: str | None = Header(default=None, alias="x-api-key")):
+    if _is_studio_public():
+        return True
+    return auth(authorization=authorization, x_api_key=x_api_key)
+
+
 # ------------------------- 请求模型 -------------------------
 
 def _persist_session_cookies(acc_id: str, cookies: dict, cookies_exp: dict | None) -> None:
@@ -3474,13 +3485,14 @@ def admin_page():
 
 # ------------------------- Web Studio API -------------------------
 @app.get("/studio/api/overview")
-def studio_overview(_=Depends(auth)):
+def studio_overview(_=Depends(studio_auth)):
     accs = store.list_accounts()
     ok_cnt = sum(1 for a in accs if a.get("ok") and a.get("enabled", True))
     tasks = store.list_tasks(50)
     running_cnt = sum(1 for t in tasks if t.get("status") in ("queued", "processing", "pending", "running", "in_progress"))
     media = _list_media_items()
     return {
+        "public_studio": _is_studio_public(),
         "accounts_total": len(accs),
         "accounts_ok": ok_cnt,
         "running_tasks": running_cnt,
@@ -3489,13 +3501,33 @@ def studio_overview(_=Depends(auth)):
     }
 
 
+@app.post("/studio/api/images")
+async def studio_images_gen(req: ImageRequest, request: Request, _=Depends(studio_auth)):
+    return await images_generations(req, request, _=True)
+
+
+@app.post("/studio/api/videos")
+async def studio_create_video(req: VideoRequest, request: Request, _=Depends(studio_auth)):
+    return await create_video(req, request, _=True)
+
+
+@app.get("/studio/api/videos/{task_id}")
+def studio_get_video(task_id: str, _=Depends(studio_auth)):
+    return get_video(task_id, _=True)
+
+
+@app.post("/studio/api/videos/{task_id}/cancel")
+def studio_cancel_video(task_id: str, request: Request, _=Depends(studio_auth)):
+    return cancel_task(task_id, request, _=True)
+
+
 @app.get("/studio/api/storyboards")
-def studio_list_storyboards(_=Depends(auth)):
+def studio_list_storyboards(_=Depends(studio_auth)):
     return {"storyboards": storyboard.list_storyboards(include_unowned=True)}
 
 
 @app.get("/studio/api/storyboards/{sb_id}")
-def studio_get_storyboard(sb_id: str, _=Depends(auth)):
+def studio_get_storyboard(sb_id: str, _=Depends(studio_auth)):
     sb = storyboard.get_storyboard(sb_id)
     if not sb:
         raise HTTPException(404, "Storyboard tidak ditemukan")
@@ -3503,14 +3535,14 @@ def studio_get_storyboard(sb_id: str, _=Depends(auth)):
 
 
 @app.delete("/studio/api/storyboards/{sb_id}")
-def studio_delete_storyboard(sb_id: str, _=Depends(auth)):
+def studio_delete_storyboard(sb_id: str, _=Depends(studio_auth)):
     if not storyboard.delete_storyboard(sb_id):
         raise HTTPException(404, "Storyboard tidak ditemukan")
     return {"ok": True}
 
 
 @app.post("/studio/api/storyboards")
-async def studio_create_storyboard(payload: dict = Body(default={}), _=Depends(auth)):
+async def studio_create_storyboard(payload: dict = Body(default={}), _=Depends(studio_auth)):
     mode = str(payload.get("mode") or "ai").strip().lower()
     prompt = str(payload.get("prompt") or "").strip()
     if not prompt:
@@ -3547,7 +3579,7 @@ async def studio_create_storyboard(payload: dict = Body(default={}), _=Depends(a
 
 
 @app.post("/studio/api/storyboards/{sb_id}/render/{ep_num}")
-async def studio_render_sb_episode(sb_id: str, ep_num: int, _=Depends(auth)):
+async def studio_render_sb_episode(sb_id: str, ep_num: int, _=Depends(studio_auth)):
     sb = storyboard.get_storyboard(sb_id)
     if not sb:
         raise HTTPException(404, "Storyboard tidak ditemukan")
@@ -3582,7 +3614,7 @@ async def studio_render_sb_episode(sb_id: str, ep_num: int, _=Depends(auth)):
 
 
 @app.post("/studio/api/storyboards/{sb_id}/merge")
-async def studio_merge_storyboard(sb_id: str, payload: dict = Body(default={}), _=Depends(auth)):
+async def studio_merge_storyboard(sb_id: str, payload: dict = Body(default={}), _=Depends(studio_auth)):
     sb = storyboard.get_storyboard(sb_id)
     if not sb:
         raise HTTPException(404, "Storyboard tidak ditemukan")
@@ -3606,7 +3638,7 @@ async def studio_merge_storyboard(sb_id: str, payload: dict = Body(default={}), 
 
 
 @app.post("/studio/api/edit-pro")
-async def studio_edit_pro(request: Request, _=Depends(auth)):
+async def studio_edit_pro(request: Request, _=Depends(studio_auth)):
     form = await request.form(max_files=24, max_fields=30)
     tmp_dir = tempfile.mkdtemp(prefix="m2a_webedit_")
     try:

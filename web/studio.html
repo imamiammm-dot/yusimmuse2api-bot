@@ -251,7 +251,7 @@ label.lbl{display:block;font-size:12px;font-weight:700;text-transform:uppercase;
     </a>
     <div class="top-actions">
       <div class="pill" id="svcPill"><span class="dot" id="svcDot"></span><span id="svcTxt">Cek status...</span></div>
-      <button class="ghost mini" onclick="openKeyModal()" id="keyBtn">🔑 Hubungkan API Key</button>
+      <button class="ghost mini" onclick="openKeyModal()" id="keyBtn" style="display:none">🔑 Hubungkan API Key</button>
       <a class="btn ghost mini" href="/admin">⚙️ Admin Panel</a>
     </div>
   </div>
@@ -713,8 +713,13 @@ async function apiFetch(url, opts={}){
   return data;
 }
 
-function updateKeyUI(ok){
+function updateKeyUI(ok, isPublic=false){
   const btn = document.getElementById('keyBtn');
+  if(isPublic){
+    btn.style.display = 'none';
+    return;
+  }
+  btn.style.display = 'inline-flex';
   if(ok){
     btn.textContent = '🔑 API Terhubung ✅';
   }else if(API_KEY){
@@ -804,11 +809,11 @@ async function loadOverview(){
     document.getElementById('stMedia').textContent = d.media_count;
     cachedMedia = d.media || [];
     renderGallery();
-    updateKeyUI(true);
+    updateKeyUI(true, !!d.public_studio);
   }catch(e){
     document.getElementById('svcDot').className = 'dot err';
     document.getElementById('svcTxt').textContent = API_KEY ? 'Perlu API Key Valid' : 'Masukkan API Key';
-    updateKeyUI(false);
+    updateKeyUI(false, false);
   }
 }
 
@@ -867,7 +872,7 @@ async function startVideoGen(){
     <div class="status-msg" id="vStatusTxt">Menunggu antrean akun AI...</div>
   `;
   try{
-    const res = await apiFetch('/v1/videos', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(payload)});
+    const res = await apiFetch('/studio/api/videos', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(payload)});
     activeVideoTask = res.id || res.task_id;
     cancelBtn.style.display = 'inline-flex';
     pollVideoTask();
@@ -881,7 +886,7 @@ async function pollVideoTask(){
   if(!activeVideoTask) return;
   clearTimeout(videoPollTimer);
   try{
-    const t = await apiFetch('/v1/videos/' + encodeURIComponent(activeVideoTask));
+    const t = await apiFetch('/studio/api/videos/' + encodeURIComponent(activeVideoTask));
     const pbar = document.getElementById('vPbar');
     const stxt = document.getElementById('vStatusTxt');
     const p = Math.max(12, Math.min(99, Number(t.progress || 15)));
@@ -918,7 +923,7 @@ async function pollVideoTask(){
 async function cancelActiveVideo(){
   if(!activeVideoTask) return;
   try{
-    await apiFetch('/v1/videos/' + encodeURIComponent(activeVideoTask) + '/cancel', {method:'POST'});
+    await apiFetch('/studio/api/videos/' + encodeURIComponent(activeVideoTask) + '/cancel', {method:'POST'});
     toast('Permintaan stop dikirim.');
   }catch(e){ toast(e.message); }
 }
@@ -943,7 +948,7 @@ async function startImageGen(){
       response_format: 'url',
       ...(imageRefs.length ? {images: imageRefs.map(r => r.url)} : {})
     };
-    const res = await apiFetch('/v1/images/generations', {
+    const res = await apiFetch('/studio/api/images', {
       method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(payload)
     });
     const rawUrl = (res.data && res.data[0] && res.data[0].url) || '';
@@ -1116,7 +1121,7 @@ async function renderSbEp(sbId, epNum){
     const tid = res.task_id;
     const poll = async () => {
       try{
-        const t = await apiFetch('/v1/videos/' + encodeURIComponent(tid));
+        const t = await apiFetch('/studio/api/videos/' + encodeURIComponent(tid));
         if(t.status === 'completed' || t.status === 'failed' || t.status === 'cancelled'){
           toast(t.status === 'completed' ? `Episode ${epNum} selesai!` : `Episode ${epNum} ${t.status}`);
           openSbDetail(sbId);
