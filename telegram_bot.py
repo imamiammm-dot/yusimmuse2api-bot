@@ -291,6 +291,15 @@ def _session_state(chat_id: int) -> dict:
                     **dict(loaded.get("sb_opts") or {}),
                 },
                 "nar_opts": dict(loaded.get("nar_opts") or {"aspect_ratio": "9:16", "ai_bg_volume": 0.10}),
+                "vedit_opts": dict(loaded.get("vedit_opts") or {
+                    "aspect_ratio": "",
+                    "speed": 1.0,
+                    "color_grade": "auto",
+                    "transition": "auto",
+                    "bgm_path": "",
+                    "watermark": "",
+                    "trim_raw": "",
+                }),
                 "recent_emails": list(loaded.get("recent_emails") or [])[:5],
             }
             _USER_SESSIONS[sid] = sess
@@ -354,6 +363,9 @@ def _main_menu_markup(chat_id: int | None = None) -> dict:
         [
             {"text": "📖 Storyboard / Serial", "callback_data": "act:sb_menu"},
             {"text": "🎙 Studio Narasi", "callback_data": "act:nar_menu"},
+        ],
+        [
+            {"text": "✂️ Edit Video Pro (Otomatis)", "callback_data": "act:vedit_menu"},
         ],
         [
             {"text": "👥 Daftar Akun", "callback_data": "act:accounts"},
@@ -2821,6 +2833,11 @@ def _sb_meta_panel(chat_id: int, sb_id: str) -> tuple[str, dict]:
         {"text": f"{'✅ ' if vstyle == k else ''}{lbl}", "callback_data": f"sb_m_vs:{sb_id}:{k}"}
         for k, lbl in (("real", "Real"), ("clay", "Clay"), ("pixel", "Pixel"), ("comic", "Komik"))
     ]
+    burn_sub = bool(sb.get("burn_sub", True))
+    c_grade = sb.get("color_grade") or "auto"
+    c_lbl = video_merge.COLOR_GRADE_LABELS.get(c_grade, c_grade)
+    has_bgm = bool(sb.get("bgm_path") and os.path.isfile(str(sb.get("bgm_path"))))
+    wm_txt = str(sb.get("watermark") or "").strip()
     rows = [
         vs_row,
         *([[
@@ -2830,6 +2847,14 @@ def _sb_meta_panel(chat_id: int, sb_id: str) -> tuple[str, dict]:
         pres_row1,
         pres_row2,
         [{"text": f"🖼 Ref Otomatis Ep: {'ON' if sb.get('auto_ref', True) else 'OFF'}", "callback_data": f"sb_autoref:{sb_id}"}],
+        [
+            {"text": f"💬 Subtitle: {'ON' if burn_sub else 'OFF'}", "callback_data": f"sb_burnsub:{sb_id}"},
+            {"text": f"🎨 Tone: {c_lbl[:16]}", "callback_data": f"sb_tone:{sb_id}"},
+        ],
+        [
+            {"text": "🎵 Hapus BGM" if has_bgm else "🎵 Tambah BGM", "callback_data": f"sb_bgmclr:{sb_id}" if has_bgm else f"sb_bgm:{sb_id}"},
+            {"text": "🏷 Hapus WM" if wm_txt else "🏷 Watermark", "callback_data": f"sb_wmclr:{sb_id}" if wm_txt else f"sb_wm:{sb_id}"},
+        ],
         [{"text": "✏️ Edit Teks Gaya & Karakter", "callback_data": f"sb_edit_meta:{sb_id}"}],
     ]
     if sb.get("pinned_account_id"):
@@ -2839,12 +2864,14 @@ def _sb_meta_panel(chat_id: int, sb_id: str) -> tuple[str, dict]:
         sb.get("voice_gender", ""), sb.get("voice_age", ""), sb.get("voice_accent", "")
     )
     txt = (
-        f"🎨 <b>Atur Gaya, Genre & Kontinuitas — {html.escape(str(sb.get('title') or ''))}</b>\n\n"
+        f"🎨 <b>Atur Gaya, Genre & Edit Pro — {html.escape(str(sb.get('title') or ''))}</b>\n\n"
         f"• Preset Gaya Visual: <b>{style_lbl}</b>\n"
         f"• Jenis Video: <b>{html.escape(str(sb.get('video_style') or 'Bebas'))}</b>\n"
         f"• Genre Cerita: <b>{html.escape(str(sb.get('genre') or 'Bebas'))}</b>\n"
         f"• Suara / Vokal: <b>{html.escape(voice_desc or 'Bebas')}</b>\n"
         f"• Ref Otomatis antar Episode: <b>{'ON' if sb.get('auto_ref', True) else 'OFF (Teks Murni)'}</b>\n"
+        f"• Edit Pro — Subtitle Auto: <b>{'ON' if burn_sub else 'OFF'}</b> | Tone: <b>{html.escape(c_lbl)}</b>\n"
+        f"• Musik BGM (Ducking): <b>{'Aktif (' + html.escape(os.path.basename(str(sb.get('bgm_path')))) + ')' if has_bgm else 'Tidak ada'}</b> | Watermark: <b>{html.escape(wm_txt) if wm_txt else '-'}</b>\n"
         f"• Akun Terkunci: <code>{html.escape(str(sb.get('pinned_account_id') or '- (Otomatis saat render)'))}</code>\n"
         f"• Deskripsi Gaya: <i>{html.escape(str(sb.get('style') or '-')[:180])}</i>\n"
         f"• Karakter: <i>{html.escape(str(sb.get('characters') or '-')[:180])}</i>"
@@ -2862,7 +2889,9 @@ def handle_sb_view(chat_id: int, sb_id: str, msg_id: int | None = None, edit_msg
     done_cnt = sum(1 for e in eps if e.get("status") == "done")
     next_ep = next((e for e in eps if e.get("status") != "done"), None)
     trans = sb.get("transition") or "new"
-    edit_trans = sb.get("edit_transition") or "crossfade"
+    edit_trans = sb.get("edit_transition") or "auto"
+    c_grade = sb.get("color_grade") or "auto"
+    burn_sub = bool(sb.get("burn_sub", True))
     speech_qc = bool(sb.get("speech_qc"))
     ref_cnt = len(sb.get("ref_images") or [])
     ep_lines = []
@@ -2892,7 +2921,7 @@ def handle_sb_view(chat_id: int, sb_id: str, msg_id: int | None = None, edit_msg
         f"• Karakter: <i>{html.escape(str(sb.get('characters') or '-')[:140])}</i>\n"
         f"• Format: <b>{sb.get('duration')}d</b> | <b>{sb.get('aspect_ratio')}</b> | Foto Ref: <b>{ref_cnt}</b>\n"
         f"• Transisi AI: <b>{_TRANS_LABELS.get(trans, trans)}</b>\n"
-        f"• Transisi Edit: <b>{video_merge.EDIT_TRANSITION_LABELS.get(edit_trans, edit_trans)}</b> | Audit Dialog: <b>{'ON' if speech_qc else 'OFF'}</b>\n"
+        f"• Edit Pro: <b>{video_merge.EDIT_TRANSITION_LABELS.get(edit_trans, edit_trans)}</b> | Tone: <b>{video_merge.COLOR_GRADE_LABELS.get(c_grade, c_grade)}</b> | Sub: <b>{'ON' if burn_sub else 'OFF'}</b> | Audit: <b>{'ON' if speech_qc else 'OFF'}</b>\n"
         f"• Progres: <b>{done_cnt}/{len(eps)} Episode</b>\n\n"
         + "\n".join(ep_lines)
     )
@@ -2916,7 +2945,7 @@ def handle_sb_view(chat_id: int, sb_id: str, msg_id: int | None = None, edit_msg
     ])
     skip_on = bool(sb.get("skip_on_fail"))
     rows.append([
-        {"text": "🎨 Atur Gaya/Genre", "callback_data": f"sb_meta_menu:{sb['id']}"},
+        {"text": "🎨 Gaya & Edit Pro", "callback_data": f"sb_meta_menu:{sb['id']}"},
         {"text": f"⏭ Skip Gagal: {'ON' if skip_on else 'OFF'}", "callback_data": f"sb_skipfail:{sb['id']}"},
     ])
     if done_cnt >= 2:
@@ -3262,7 +3291,7 @@ def _handle_pro_merge(chat_id: int, mode: str, obj_id: str, force: bool = False)
         audit_fn = storyboard.audit_storyboard_clips
         view_cb = f"sb_view:{obj_id}"
         view_label = "📖 Buka Storyboard"
-        default_trans = "crossfade"
+        default_trans = "auto"
         unit_label = "Episode"
     else:
         obj = narration_studio.get_project(obj_id)
@@ -3279,11 +3308,13 @@ def _handle_pro_merge(chat_id: int, mode: str, obj_id: str, force: bool = False)
     title = str(obj.get("title") or obj_id)
     edit_trans = obj.get("edit_transition") or default_trans
     trans_label = video_merge.EDIT_TRANSITION_LABELS.get(edit_trans, edit_trans)
+    c_grade = obj.get("color_grade") or "auto"
+    grade_label = video_merge.COLOR_GRADE_LABELS.get(c_grade, c_grade)
     run_speech = bool(obj.get("speech_qc")) and not force
     status_msg_id = send_text(
         chat_id,
         f"🔍 <b>Audit QC & Pro Editing — {html.escape(title)}</b>\n"
-        f"• Transisi: <b>{html.escape(trans_label)}</b>\n"
+        f"• Transisi: <b>{html.escape(trans_label)}</b> | Tone: <b>{html.escape(grade_label)}</b>\n"
         + ("• Mode paksa: memindai auto-trim sebelum menggabungkan..." if force else "• Memeriksa video, audio, dan sinkronisasi tiap klip..."),
         parse_mode="HTML",
     )
@@ -3308,7 +3339,7 @@ def _handle_pro_merge(chat_id: int, mode: str, obj_id: str, force: bool = False)
             chat_id,
             status_msg_id,
             f"🎞 <b>Menggabungkan {html.escape(title)}</b>...\n"
-            f"• Auto-trim + Noise Reduction + Mastering -16 LUFS\n"
+            f"• Auto-trim + Blur BG + {html.escape(grade_label)} + Audio -16 LUFS\n"
             f"• Transisi: <b>{html.escape(trans_label)}</b>",
             parse_mode="HTML",
         )
@@ -3334,12 +3365,13 @@ def _handle_pro_merge(chat_id: int, mode: str, obj_id: str, force: bool = False)
         bot_access.record_media_owner(media_name, _sid(chat_id))
         trimmed_cnt = sum(1 for b in (trim_bounds or []) if b is not None)
         qc_note = f"Auto-trim {trimmed_cnt} klip" if trimmed_cnt else "QC Lolos"
+        caption = f"🎞 {title} ({count} {unit_label} • {trans_label} • {grade_label} • {qc_note} • -16 LUFS)"
         _deliver_video_bytes(
             chat_id,
             None,
             status_msg_id,
             None,
-            caption=f"🎞 {title} ({count} {unit_label} • {trans_label} • {qc_note} • Audio -16 LUFS)",
+            caption=caption,
             public_url=f"/v1/media/{media_name}",
             done_markup={"inline_keyboard": [[{"text": view_label, "callback_data": view_cb}, {"text": "🏠 Menu Utama", "callback_data": "act:menu"}]]},
             local_file_path=out_path,
@@ -3352,6 +3384,241 @@ def _handle_pro_merge(chat_id: int, mode: str, obj_id: str, force: bool = False)
             reply_markup={"inline_keyboard": [[{"text": view_label, "callback_data": view_cb}]]},
             parse_mode="HTML",
         )
+
+
+VEDIT_DIR = os.path.join(CFG.data_dir, "vedit_pro")
+VEDIT_BUFFERS: dict[str, list[dict]] = {}
+
+
+def _vedit_opts_for(chat_id: int) -> dict:
+    o = _session_state(chat_id).setdefault("vedit_opts", {})
+    o.setdefault("aspect_ratio", "")
+    o.setdefault("speed", 1.0)
+    o.setdefault("color_grade", "auto")
+    o.setdefault("transition", "auto")
+    o.setdefault("bgm_path", "")
+    o.setdefault("watermark", "")
+    o.setdefault("trim_raw", "")
+    return o
+
+
+def _vedit_buffer_for(chat_id: int) -> list[dict]:
+    return VEDIT_BUFFERS.setdefault(_sid(chat_id), [])
+
+
+def _vedit_add_file(chat_id: int, file_path: str, label: str = "") -> dict:
+    info = video_merge.probe_streams(file_path)
+    item = {
+        "path": file_path,
+        "label": (label or os.path.basename(file_path))[:36],
+        "duration": float(info.get("duration") or 0.0),
+        "w": int(info.get("width") or 0),
+        "h": int(info.get("height") or 0),
+    }
+    buf = _vedit_buffer_for(chat_id)
+    buf.append(item)
+    return item
+
+
+def _vedit_save_tg_video(chat_id: int, video_obj: dict) -> tuple[str, str]:
+    fsize = int(video_obj.get("file_size") or 0)
+    if fsize > 20 * 1024 * 1024:
+        raise ValueError(
+            "File video melebihi batas unduh bot Telegram (20 MB). "
+            "Kompres sedikit atau kirim path file lokal di server."
+        )
+    tg_path, raw = _download_tg_file_bytes(video_obj["file_id"])
+    orig_name = str(video_obj.get("file_name") or os.path.basename(tg_path) or "clip.mp4")
+    ext = os.path.splitext(orig_name)[1].lower()
+    if ext not in (".mp4", ".mov", ".mkv", ".webm", ".m4v"):
+        ext = ".mp4"
+    udir = os.path.join(VEDIT_DIR, _sid(chat_id))
+    os.makedirs(udir, exist_ok=True)
+    out = os.path.join(udir, f"clip_{int(time.time())}_{uuid.uuid4().hex[:6]}{ext}")
+    with open(out, "wb") as f:
+        f.write(raw)
+    return out, orig_name
+
+
+def _vedit_save_tg_audio(chat_id: int, audio_obj: dict) -> str:
+    tg_p, raw_aud = _download_tg_file_bytes(audio_obj["file_id"])
+    ext_aud = os.path.splitext(audio_obj.get("file_name") or tg_p or ".mp3")[1].lower() or ".mp3"
+    udir = os.path.join(VEDIT_DIR, _sid(chat_id))
+    os.makedirs(udir, exist_ok=True)
+    out = os.path.join(udir, f"bgm_{int(time.time())}_{uuid.uuid4().hex[:6]}{ext_aud}")
+    with open(out, "wb") as bf:
+        bf.write(raw_aud)
+    return out
+
+
+def _vedit_panel_content(chat_id: int) -> tuple[str, dict]:
+    o = _vedit_opts_for(chat_id)
+    buf = [it for it in _vedit_buffer_for(chat_id) if os.path.isfile(str(it.get("path") or ""))]
+    VEDIT_BUFFERS[_sid(chat_id)] = buf
+
+    ar = o.get("aspect_ratio") or ""
+    spd = float(o.get("speed") or 1.0)
+    tone = o.get("color_grade") or "auto"
+    tr = o.get("transition") or "auto"
+    tone_lbl = video_merge.COLOR_GRADE_LABELS.get(tone, tone)
+    tr_lbl = video_merge.EDIT_TRANSITION_LABELS.get(tr, tr)
+    bgm_ok = bool(o.get("bgm_path") and os.path.isfile(str(o.get("bgm_path"))))
+    bgm_lbl = os.path.basename(str(o.get("bgm_path")))[:20] if bgm_ok else "Tidak ada"
+    wm = str(o.get("watermark") or "").strip()
+    trim_raw = str(o.get("trim_raw") or "").strip()
+
+    clip_lines = []
+    for idx, it in enumerate(buf, start=1):
+        res_s = f"{it['w']}x{it['h']}" if it.get("w") and it.get("h") else "?"
+        clip_lines.append(
+            f"  {idx}. <code>{html.escape(it['label'])}</code> ({res_s}, {it['duration']:.1f}d)"
+        )
+    clips_block = (
+        "\n".join(clip_lines)
+        if clip_lines
+        else "<i>Belum ada video. Kirim 1 atau beberapa video (.mp4) langsung ke chat ini.</i>"
+    )
+
+    text = (
+        "✂️ <b>Edit Video Pro (Otomatis)</b>\n\n"
+        f"• Klip Antrean (<b>{len(buf)}</b>):\n{clips_block}\n\n"
+        "• <b>Enhancement Otomatis Aktif:</b>\n"
+        "  Smart Blur BG (anti garis hitam) + Noise Reduction + Mastering -16 LUFS\n"
+        f"• Rasio Output: <b>{ar or 'Auto (Ikuti Klip 1)'}</b> | Speed: <b>{spd:g}x</b>\n"
+        f"• Tone Warna: <b>{html.escape(tone_lbl)}</b> | Transisi Gabung: <b>{html.escape(tr_lbl)}</b>\n"
+        f"• Trim: <b>{html.escape(trim_raw or 'Full')}</b> | BGM Ducking: <b>{html.escape(bgm_lbl)}</b> | Watermark: <b>{html.escape(wm or '-')}</b>\n\n"
+        "Kirim video tambahan ke chat ini kapan saja, atur preset di bawah jika perlu, lalu klik <b>Proses Edit Pro Sekarang</b>."
+    )
+
+    ar_row = [
+        {"text": f"{'✅ ' if ar == val else ''}{lbl}", "callback_data": f"vedit:ar:{val}"}
+        for val, lbl in (("", "Auto"), ("9:16", "9:16"), ("16:9", "16:9"), ("1:1", "1:1"))
+    ]
+    spd_row = [
+        {"text": f"{'✅ ' if abs(spd - val) < 0.01 else ''}{val:g}x", "callback_data": f"vedit:spd:{val:g}"}
+        for val in (0.75, 1.0, 1.25, 1.5)
+    ]
+    rows: list[list[dict]] = [
+        ar_row,
+        spd_row,
+        [
+            {"text": f"🎨 Tone: {tone_lbl[:15]}", "callback_data": "vedit:tone"},
+            {"text": f"🎚 Transisi: {tr_lbl[:13]}", "callback_data": "vedit:tr"},
+        ],
+        [
+            {"text": "✂️ Trim" + (f" ({trim_raw})" if trim_raw else ""), "callback_data": "vedit:trim"},
+            {"text": "🏷 Watermark" + (" ✅" if wm else ""), "callback_data": "vedit:wm"},
+            {"text": "🎵 BGM" + (" ✅" if bgm_ok else ""), "callback_data": "vedit:bgm"},
+        ],
+    ]
+    clear_row = []
+    if trim_raw:
+        clear_row.append({"text": "✖ Trim", "callback_data": "vedit:trimclr"})
+    if wm:
+        clear_row.append({"text": "✖ Watermark", "callback_data": "vedit:wmclr"})
+    if bgm_ok:
+        clear_row.append({"text": "✖ BGM", "callback_data": "vedit:bgmclr"})
+    if clear_row:
+        rows.append(clear_row)
+    if buf:
+        rows.append([
+            {"text": "➖ Hapus Klip Terakhir", "callback_data": "vedit:pop"},
+            {"text": "🗑 Kosongkan Antrean", "callback_data": "vedit:clr"},
+        ])
+        rows.append([
+            {"text": f"✨ Proses Edit Pro Sekarang ({len(buf)} klip)", "callback_data": "vedit:run"},
+        ])
+    rows.append([{"text": "🏠 Menu Utama", "callback_data": "act:menu"}])
+    return text, {"inline_keyboard": rows}
+
+
+def handle_vedit_menu(chat_id: int, msg_id: int | None = None, edit_msg_id: int | None = None):
+    PENDING_ACTION[chat_id] = "vedit"
+    txt, markup = _vedit_panel_content(chat_id)
+    if edit_msg_id:
+        edit_text(chat_id, edit_msg_id, txt, reply_markup=markup, parse_mode="HTML")
+    else:
+        send_text(chat_id, txt, reply_to=msg_id, reply_markup=markup, parse_mode="HTML")
+
+
+def _handle_vedit_process(chat_id: int):
+    buf = [it for it in _vedit_buffer_for(chat_id) if os.path.isfile(str(it.get("path") or ""))]
+    if not buf:
+        send_text(chat_id, "❌ Belum ada video dalam antrean. Kirimkan minimal 1 file video.", parse_mode="HTML")
+        return
+    o = dict(_vedit_opts_for(chat_id))
+    files = [it["path"] for it in buf]
+    ar = str(o.get("aspect_ratio") or "")
+    spd = float(o.get("speed") or 1.0)
+    tone = str(o.get("color_grade") or "auto")
+    tr = str(o.get("transition") or "auto")
+    bgm_path = str(o.get("bgm_path") or "")
+    wm = str(o.get("watermark") or "")
+    trim_range = video_merge.parse_time_range(str(o.get("trim_raw") or ""))
+
+    status_msg_id = send_text(
+        chat_id,
+        f"✂️ <b>Memproses Edit Video Pro ({len(files)} klip)...</b>\n"
+        f"• Tone: <b>{html.escape(video_merge.COLOR_GRADE_LABELS.get(tone, tone))}</b> | "
+        f"Transisi: <b>{html.escape(video_merge.EDIT_TRANSITION_LABELS.get(tr, tr))}</b> | "
+        f"Speed: <b>{spd:g}x</b>\n"
+        "• Menerapkan Blur BG + Color Grading + Audio Mastering -16 LUFS...",
+        parse_mode="HTML",
+    )
+
+    def _run():
+        job = _new_job(chat_id, "vedit", f"Edit Pro ({len(files)} klip)")
+        try:
+            cb = _make_throttled_progress_cb(chat_id, status_msg_id)
+            os.makedirs(CFG.media_dir, exist_ok=True)
+            media_name = f"vedit_{int(time.time())}_{uuid.uuid4().hex[:6]}.mp4"
+            out_path = os.path.join(CFG.media_dir, media_name)
+            count = video_merge.edit_video_pro(
+                files,
+                out_path,
+                aspect_ratio=ar,
+                speed=spd,
+                trim_range=trim_range,
+                color_grade=tone,
+                blur_bg=True,
+                transition_style=tr,
+                bgm_path=bgm_path if bgm_path and os.path.isfile(bgm_path) else "",
+                watermark=wm,
+                progress_cb=cb,
+            )
+            bot_access.record_media_owner(out_path, _sid(chat_id))
+            bot_access.record_media_owner(media_name, _sid(chat_id))
+            tone_lbl = video_merge.COLOR_GRADE_LABELS.get(tone, tone)
+            caption = f"✂️ Edit Video Pro ({count} klip • {tone_lbl} • Speed {spd:g}x • -16 LUFS)"
+            _deliver_video_bytes(
+                chat_id,
+                None,
+                status_msg_id,
+                None,
+                caption=caption,
+                public_url=f"/v1/media/{media_name}",
+                done_markup={
+                    "inline_keyboard": [
+                        [
+                            {"text": "✂️ Buka Editor Video", "callback_data": "act:vedit_menu"},
+                            {"text": "🏠 Menu Utama", "callback_data": "act:menu"},
+                        ]
+                    ]
+                },
+                local_file_path=out_path,
+            )
+        except Exception as exc:
+            edit_text(
+                chat_id,
+                status_msg_id,
+                f"❌ Gagal Edit Video Pro: {html.escape(str(exc))}",
+                reply_markup={"inline_keyboard": [[{"text": "✂️ Buka Editor Video", "callback_data": "act:vedit_menu"}]]},
+                parse_mode="HTML",
+            )
+        finally:
+            _finish_job(job)
+
+    threading.Thread(target=_run, daemon=True).start()
 
 
 def _handle_sb_merge(chat_id: int, sb_id: str, force: bool = False):
@@ -4773,9 +5040,9 @@ def _dispatch_callback(chat_id: int, msg_id: int | None, data: str):
         sb_id = data.split(":", 1)[1]
         sb = storyboard.get_storyboard(sb_id)
         if sb and _can_access_owned(sb, chat_id):
-            order = ["crossfade", "fadeblack", "cut"]
-            cur = sb.get("edit_transition") or "crossfade"
-            sb["edit_transition"] = order[(order.index(cur) + 1) % len(order)] if cur in order else "crossfade"
+            order = ["auto", "crossfade", "dissolve", "slideleft", "wipeleft", "zoomin", "fadeblack", "fadewhite", "cut"]
+            cur = sb.get("edit_transition") or "auto"
+            sb["edit_transition"] = order[(order.index(cur) + 1) % len(order)] if cur in order else "auto"
             storyboard.save_storyboard(sb)
         handle_sb_view(chat_id, sb_id, edit_msg_id=msg_id)
     elif data.startswith("sb_speech_qc:"):
@@ -4917,6 +5184,65 @@ def _dispatch_callback(chat_id: int, msg_id: int | None, data: str):
             storyboard.save_storyboard(sb)
             txt, markup = _sb_meta_panel(chat_id, sb_id)
             edit_text(chat_id, msg_id, txt, reply_markup=markup, parse_mode="HTML")
+    elif data.startswith("sb_burnsub:"):
+        sb_id = data.split(":", 1)[1]
+        sb = storyboard.get_storyboard(sb_id)
+        if sb and _can_access_owned(sb, chat_id):
+            sb["burn_sub"] = not bool(sb.get("burn_sub", True))
+            storyboard.save_storyboard(sb)
+            txt, markup = _sb_meta_panel(chat_id, sb_id)
+            edit_text(chat_id, msg_id, txt, reply_markup=markup, parse_mode="HTML")
+    elif data.startswith("sb_tone:"):
+        sb_id = data.split(":", 1)[1]
+        sb = storyboard.get_storyboard(sb_id)
+        if sb and _can_access_owned(sb, chat_id):
+            order = ["auto", "vivid", "warm", "dramatic", "vintage", "off"]
+            cur = sb.get("color_grade") or "auto"
+            sb["color_grade"] = order[(order.index(cur) + 1) % len(order)] if cur in order else "auto"
+            storyboard.save_storyboard(sb)
+            txt, markup = _sb_meta_panel(chat_id, sb_id)
+            edit_text(chat_id, msg_id, txt, reply_markup=markup, parse_mode="HTML")
+    elif data.startswith("sb_bgmclr:"):
+        sb_id = data.split(":", 1)[1]
+        sb = storyboard.get_storyboard(sb_id)
+        if sb and _can_access_owned(sb, chat_id):
+            storyboard.clear_storyboard_bgm(sb_id)
+            txt, markup = _sb_meta_panel(chat_id, sb_id)
+            edit_text(chat_id, msg_id, txt, reply_markup=markup, parse_mode="HTML")
+    elif data.startswith("sb_bgm:"):
+        sb_id = data.split(":", 1)[1]
+        sb = storyboard.get_storyboard(sb_id)
+        if sb and _can_access_owned(sb, chat_id):
+            PENDING_ACTION[chat_id] = f"sb_bgm:{sb_id}"
+            edit_text(
+                chat_id,
+                msg_id,
+                "🎵 <b>Musik BGM Storyboard (Auto-Ducking)</b>\n\n"
+                "Kirimkan file audio (<code>.mp3</code> / <code>.m4a</code> / <code>.wav</code> / Voice Note).\n"
+                "Saat digabungkan nanti, volume musik otomatis mengecil halus tiap ada dialog karakter.",
+                reply_markup={"inline_keyboard": [[{"text": "❌ Batal", "callback_data": f"sb_meta_menu:{sb_id}"}]]},
+                parse_mode="HTML",
+            )
+    elif data.startswith("sb_wmclr:"):
+        sb_id = data.split(":", 1)[1]
+        sb = storyboard.get_storyboard(sb_id)
+        if sb and _can_access_owned(sb, chat_id):
+            sb.pop("watermark", None)
+            storyboard.save_storyboard(sb)
+            txt, markup = _sb_meta_panel(chat_id, sb_id)
+            edit_text(chat_id, msg_id, txt, reply_markup=markup, parse_mode="HTML")
+    elif data.startswith("sb_wm:"):
+        sb_id = data.split(":", 1)[1]
+        sb = storyboard.get_storyboard(sb_id)
+        if sb and _can_access_owned(sb, chat_id):
+            PENDING_ACTION[chat_id] = f"sb_wm:{sb_id}"
+            edit_text(
+                chat_id,
+                msg_id,
+                "🏷 <b>Watermark Storyboard</b>\n\nKirim teks watermark singkat (mis. <code>@channelku</code>):",
+                reply_markup={"inline_keyboard": [[{"text": "❌ Batal", "callback_data": f"sb_meta_menu:{sb_id}"}]]},
+                parse_mode="HTML",
+            )
     elif data.startswith("sb_audit:"):
         sb_id = data.split(":", 1)[1]
         _handle_pro_audit(chat_id, "sb", sb_id)
@@ -5029,6 +5355,86 @@ def _dispatch_callback(chat_id: int, msg_id: int | None, data: str):
         if _can_access_owned(storyboard.get_storyboard(sb_id), chat_id):
             storyboard.delete_storyboard(sb_id)
         handle_sb_menu(chat_id, edit_msg_id=msg_id)
+    elif data == "act:vedit_menu":
+        handle_vedit_menu(chat_id, edit_msg_id=msg_id)
+    elif data.startswith("vedit:"):
+        parts = data.split(":", 2)
+        act = parts[1]
+        val = parts[2] if len(parts) > 2 else ""
+        o = _vedit_opts_for(chat_id)
+        if act == "ar":
+            o["aspect_ratio"] = val
+            _save_session_state(chat_id)
+            handle_vedit_menu(chat_id, edit_msg_id=msg_id)
+        elif act == "spd":
+            try:
+                o["speed"] = float(val)
+            except Exception:
+                o["speed"] = 1.0
+            _save_session_state(chat_id)
+            handle_vedit_menu(chat_id, edit_msg_id=msg_id)
+        elif act == "tone":
+            order = ["auto", "vivid", "warm", "dramatic", "vintage", "off"]
+            cur = o.get("color_grade") or "auto"
+            o["color_grade"] = order[(order.index(cur) + 1) % len(order)] if cur in order else "auto"
+            _save_session_state(chat_id)
+            handle_vedit_menu(chat_id, edit_msg_id=msg_id)
+        elif act == "tr":
+            order = ["auto", "crossfade", "dissolve", "slideleft", "wipeleft", "zoomin", "fadeblack", "fadewhite", "cut"]
+            cur = o.get("transition") or "auto"
+            o["transition"] = order[(order.index(cur) + 1) % len(order)] if cur in order else "auto"
+            _save_session_state(chat_id)
+            handle_vedit_menu(chat_id, edit_msg_id=msg_id)
+        elif act == "trim":
+            PENDING_ACTION[chat_id] = "vedit_trim"
+            edit_text(
+                chat_id,
+                msg_id,
+                "✂️ <b>Potong Waktu Video (Trim)</b>\n\nKirim rentang waktu, misalnya:\n<code>0:02-0:15</code> atau <code>2.5-12</code>",
+                reply_markup={"inline_keyboard": [[{"text": "❌ Batal", "callback_data": "act:vedit_menu"}]]},
+                parse_mode="HTML",
+            )
+        elif act == "trimclr":
+            o["trim_raw"] = ""
+            _save_session_state(chat_id)
+            handle_vedit_menu(chat_id, edit_msg_id=msg_id)
+        elif act == "wm":
+            PENDING_ACTION[chat_id] = "vedit_wm"
+            edit_text(
+                chat_id,
+                msg_id,
+                "🏷 <b>Watermark Video</b>\n\nKirim teks watermark singkat (mis. <code>@namaku</code>):",
+                reply_markup={"inline_keyboard": [[{"text": "❌ Batal", "callback_data": "act:vedit_menu"}]]},
+                parse_mode="HTML",
+            )
+        elif act == "wmclr":
+            o["watermark"] = ""
+            _save_session_state(chat_id)
+            handle_vedit_menu(chat_id, edit_msg_id=msg_id)
+        elif act == "bgm":
+            PENDING_ACTION[chat_id] = "vedit_bgm"
+            edit_text(
+                chat_id,
+                msg_id,
+                "🎵 <b>Tambah Musik Latar (Auto-Ducking)</b>\n\nKirim file audio (<code>.mp3</code> / <code>.m4a</code> / <code>.wav</code> / Voice Note).\nVolume musik otomatis turun saat ada suara orang.",
+                reply_markup={"inline_keyboard": [[{"text": "❌ Batal", "callback_data": "act:vedit_menu"}]]},
+                parse_mode="HTML",
+            )
+        elif act == "bgmclr":
+            o["bgm_path"] = ""
+            _save_session_state(chat_id)
+            handle_vedit_menu(chat_id, edit_msg_id=msg_id)
+        elif act == "pop":
+            buf = _vedit_buffer_for(chat_id)
+            if buf:
+                buf.pop()
+            handle_vedit_menu(chat_id, edit_msg_id=msg_id)
+        elif act == "clr":
+            VEDIT_BUFFERS[_sid(chat_id)] = []
+            handle_vedit_menu(chat_id, edit_msg_id=msg_id)
+        elif act == "run":
+            PENDING_ACTION.pop(chat_id, None)
+            _handle_vedit_process(chat_id)
     elif data == "act:nar_menu":
         handle_nar_menu(chat_id, edit_msg_id=msg_id)
     elif data == "act:nar_new":
@@ -5083,7 +5489,7 @@ def _dispatch_callback(chat_id: int, msg_id: int | None, data: str):
         proj_id = data.split(":", 1)[1]
         proj = narration_studio.get_project(proj_id)
         if proj and _can_access_owned(proj, chat_id):
-            order = ["cut", "fadeblack", "crossfade"]
+            order = ["cut", "auto", "crossfade", "dissolve", "slideleft", "fadeblack"]
             cur = proj.get("edit_transition") or "cut"
             proj["edit_transition"] = order[(order.index(cur) + 1) % len(order)] if cur in order else "cut"
             narration_studio.save_project(proj)
@@ -5415,6 +5821,12 @@ def _dispatch_message(msg: dict, chat_id: int, user_id: int | None, msg_id: int 
         fn_low = (doc.get("file_name") or "").lower()
         if fn_low.endswith((".mp3", ".m4a", ".ogg", ".wav", ".flac", ".aac", ".opus")):
             audio_obj = doc
+    video_obj = msg.get("video") or msg.get("animation")
+    if not video_obj and doc:
+        fn_low_v = (doc.get("file_name") or "").lower()
+        mime_low_v = (doc.get("mime_type") or "").lower()
+        if fn_low_v.endswith((".mp4", ".mov", ".mkv", ".webm", ".m4v")) or mime_low_v.startswith("video/"):
+            video_obj = doc
 
     if doc and (doc.get("file_name") or "").lower().endswith(".ovpn"):
         _handle_ovpn_document(chat_id, msg_id, doc, text)
@@ -5550,6 +5962,8 @@ def _dispatch_message(msg: dict, chat_id: int, user_id: int | None, msg_id: int 
             handle_sb_menu(chat_id, msg_id=msg_id)
         elif cmd in ("/narasi", "/narration"):
             handle_nar_menu(chat_id, msg_id=msg_id)
+        elif cmd in ("/editvideo", "/edit", "/vedit"):
+            handle_vedit_menu(chat_id, msg_id=msg_id)
         elif cmd in ("/gdrive", "/drive"):
             handle_gdrive_menu(chat_id, msg_id=msg_id)
         elif cmd == "/stop":
@@ -5752,6 +6166,117 @@ def _dispatch_message(msg: dict, chat_id: int, user_id: int | None, msg_id: int 
                 storyboard.add_ref_image(sb_id, base64.b64decode(raw_b64), ".jpg")
         handle_sb_view(chat_id, sb_id, msg_id=msg_id)
         return
+    if pending and pending.startswith("sb_bgm:"):
+        sb_id = pending.split(":", 1)[1]
+        sb = storyboard.get_storyboard(sb_id)
+        if sb and _can_access_owned(sb, chat_id):
+            raw_aud = b""
+            ext_aud = ".mp3"
+            if audio_obj:
+                try:
+                    tg_p, raw_aud = _download_tg_file_bytes(audio_obj["file_id"])
+                    ext_aud = os.path.splitext(audio_obj.get("file_name") or tg_p or ".mp3")[1].lower() or ".mp3"
+                except Exception as exc:
+                    PENDING_ACTION[chat_id] = pending
+                    send_text(chat_id, f"❌ Gagal mengunduh audio BGM: {exc}", reply_to=msg_id)
+                    return
+            elif text and os.path.isfile(text.strip()):
+                with open(text.strip(), "rb") as af:
+                    raw_aud = af.read()
+                ext_aud = os.path.splitext(text.strip())[1].lower() or ".mp3"
+            if raw_aud:
+                storyboard.set_storyboard_bgm(sb_id, raw_aud, ext=ext_aud)
+                txt, markup = _sb_meta_panel(chat_id, sb_id)
+                send_text(chat_id, txt, reply_to=msg_id, reply_markup=markup, parse_mode="HTML")
+                return
+        PENDING_ACTION[chat_id] = pending
+        send_text(chat_id, "❌ Kirimkan file audio BGM (.mp3 / .m4a / .wav / Voice Note).", reply_to=msg_id)
+        return
+    if pending and pending.startswith("sb_wm:") and text:
+        sb_id = pending.split(":", 1)[1]
+        sb = storyboard.get_storyboard(sb_id)
+        if sb and _can_access_owned(sb, chat_id):
+            sb["watermark"] = text.strip()[:48]
+            storyboard.save_storyboard(sb)
+            txt, markup = _sb_meta_panel(chat_id, sb_id)
+            send_text(chat_id, txt, reply_to=msg_id, reply_markup=markup, parse_mode="HTML")
+        return
+    if pending == "vedit_wm" and text:
+        _vedit_opts_for(chat_id)["watermark"] = text.strip()[:48]
+        _save_session_state(chat_id)
+        handle_vedit_menu(chat_id, msg_id=msg_id)
+        return
+    if pending == "vedit_trim" and text:
+        rng = video_merge.parse_time_range(text)
+        if not rng:
+            PENDING_ACTION[chat_id] = "vedit_trim"
+            send_text(chat_id, "❌ Format waktu tidak valid. Contoh: <code>0:02-0:15</code>", reply_to=msg_id, parse_mode="HTML", reply_markup={"inline_keyboard": [[{"text": "❌ Batal", "callback_data": "act:vedit_menu"}]]})
+            return
+        _vedit_opts_for(chat_id)["trim_raw"] = text.strip()[:24]
+        _save_session_state(chat_id)
+        handle_vedit_menu(chat_id, msg_id=msg_id)
+        return
+    if pending == "vedit_bgm":
+        bgm_saved = ""
+        if audio_obj:
+            try:
+                bgm_saved = _vedit_save_tg_audio(chat_id, audio_obj)
+            except Exception as exc:
+                PENDING_ACTION[chat_id] = "vedit_bgm"
+                send_text(chat_id, f"❌ Gagal mengunduh audio: {exc}", reply_to=msg_id)
+                return
+        elif text and os.path.isfile(text.strip()):
+            bgm_saved = text.strip()
+        if bgm_saved:
+            _vedit_opts_for(chat_id)["bgm_path"] = bgm_saved
+            _save_session_state(chat_id)
+            handle_vedit_menu(chat_id, msg_id=msg_id)
+            return
+        PENDING_ACTION[chat_id] = "vedit_bgm"
+        send_text(chat_id, "❌ Kirimkan file audio BGM (.mp3 / .m4a / .wav).", reply_to=msg_id)
+        return
+    if pending == "vedit" or (video_obj and not pending):
+        if video_obj:
+            try:
+                saved_v, lbl_v = _vedit_save_tg_video(chat_id, video_obj)
+                _vedit_add_file(chat_id, saved_v, lbl_v)
+                if text and video_merge.parse_time_range(text):
+                    _vedit_opts_for(chat_id)["trim_raw"] = text.strip()[:24]
+                    _save_session_state(chat_id)
+                handle_vedit_menu(chat_id, msg_id=msg_id)
+            except Exception as exc:
+                PENDING_ACTION[chat_id] = "vedit"
+                send_text(chat_id, f"❌ Gagal memuat video: {exc}", reply_to=msg_id)
+            return
+        if pending == "vedit":
+            if audio_obj:
+                try:
+                    _vedit_opts_for(chat_id)["bgm_path"] = _vedit_save_tg_audio(chat_id, audio_obj)
+                    _save_session_state(chat_id)
+                    handle_vedit_menu(chat_id, msg_id=msg_id)
+                except Exception as exc:
+                    PENDING_ACTION[chat_id] = "vedit"
+                    send_text(chat_id, f"❌ Gagal mengunduh BGM: {exc}", reply_to=msg_id)
+                return
+            if text:
+                cand = text.strip()
+                if os.path.isfile(cand):
+                    low = cand.lower()
+                    if low.endswith((".mp3", ".m4a", ".ogg", ".wav", ".flac", ".aac", ".opus")):
+                        _vedit_opts_for(chat_id)["bgm_path"] = cand
+                    else:
+                        _vedit_add_file(chat_id, cand, os.path.basename(cand))
+                    _save_session_state(chat_id)
+                    handle_vedit_menu(chat_id, msg_id=msg_id)
+                    return
+                if video_merge.parse_time_range(cand):
+                    _vedit_opts_for(chat_id)["trim_raw"] = cand[:24]
+                    _save_session_state(chat_id)
+                    handle_vedit_menu(chat_id, msg_id=msg_id)
+                    return
+            PENDING_ACTION[chat_id] = "vedit"
+            send_text(chat_id, "📹 Kirimkan file video (<code>.mp4</code>), audio BGM, atau rentang trim (mis. <code>0:02-0:15</code>).", reply_to=msg_id, parse_mode="HTML")
+            return
     if pending == "nar_new":
         if audio_obj:
             _process_nar_audio_obj(chat_id, msg_id, audio_obj, text)

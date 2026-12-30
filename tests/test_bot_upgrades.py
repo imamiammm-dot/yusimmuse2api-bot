@@ -135,4 +135,23 @@ with tempfile.TemporaryDirectory() as home:
         telegram_bot._get_problem_accounts = orig_get_prob
     print("PASS: problem account reporting & delete suggestions (region + relogin ERR)")
     print("PASS: storyboard button-grid pickers & callback byte limit")
+
+    # 9. Edit Video Pro UI panel & callbacks <= 64 bytes + main menu button
+    main_cbs = [b["callback_data"] for row in telegram_bot._main_menu_markup()["inline_keyboard"] for b in row]
+    assert "act:vedit_menu" in main_cbs, main_cbs
+    fake_vid = os.path.join(home, "sample_clip.mp4")
+    with open(fake_vid, "wb") as fv:
+        fv.write(b"\x00\x00\x00\x18ftypmp42")
+    telegram_bot.VEDIT_BUFFERS.clear()
+    telegram_bot._vedit_buffer_for(777).append(
+        {"path": fake_vid, "label": "sample_clip.mp4", "duration": 6.0, "w": 720, "h": 1280}
+    )
+    telegram_bot._vedit_opts_for(777)["watermark"] = "@uji"
+    ve_txt, ve_mk = telegram_bot._vedit_panel_content(777)
+    assert "Edit Video Pro" in ve_txt and "sample_clip.mp4" in ve_txt and "Smart Blur BG" in ve_txt
+    ve_cbs = [b["callback_data"] for row in ve_mk["inline_keyboard"] for b in row]
+    assert "vedit:run" in ve_cbs and "vedit:tone" in ve_cbs and "vedit:tr" in ve_cbs
+    for cb in ve_cbs:
+        assert len(cb.encode("utf-8")) <= 64, cb
+    print("PASS: Edit Video Pro panel & callback byte limit")
 print("ALL PASS")

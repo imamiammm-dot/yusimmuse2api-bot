@@ -1258,6 +1258,42 @@ def build_episode_payload(sb: dict, ep_num: int, transition_override: str | None
     return payload
 
 
+def set_storyboard_bgm(sb_id: str, raw_bytes: bytes, ext: str = ".mp3") -> str | None:
+    sb = get_storyboard(sb_id)
+    if not sb:
+        return None
+    ensure_dirs()
+    old_bgm = str(sb.get("bgm_path") or "")
+    if old_bgm and os.path.isfile(old_bgm):
+        try:
+            os.remove(old_bgm)
+        except OSError:
+            pass
+    ext = ext if ext.startswith(".") else f".{ext}"
+    fname = f"{sb_id}_bgm_{uuid.uuid4().hex[:6]}{ext}"
+    fpath = os.path.join(SB_ASSETS_DIR, fname)
+    with open(fpath, "wb") as f:
+        f.write(raw_bytes)
+    sb["bgm_path"] = fpath
+    save_storyboard(sb)
+    return fpath
+
+
+def clear_storyboard_bgm(sb_id: str) -> bool:
+    sb = get_storyboard(sb_id)
+    if not sb:
+        return False
+    old_bgm = str(sb.get("bgm_path") or "")
+    if old_bgm and os.path.isfile(old_bgm):
+        try:
+            os.remove(old_bgm)
+        except OSError:
+            pass
+    sb.pop("bgm_path", None)
+    save_storyboard(sb)
+    return True
+
+
 def _completed_episode_items(sb: dict) -> list[dict]:
     items: list[dict] = []
     for ep in sorted(sb.get("episodes") or [], key=lambda x: x.get("num", 0)):
@@ -1268,6 +1304,7 @@ def _completed_episode_items(sb: dict) -> list[dict]:
                 "num": ep.get("num"),
                 "label": f"Ep {ep.get('num')} ({str(ep.get('title') or '')[:20]})",
                 "path": p,
+                "dialog": str(ep.get("dialog") or "").strip(),
                 "expected_text": f"{ep.get('title') or ''}. {ep.get('prompt') or ''}",
             })
     return items
@@ -1302,7 +1339,7 @@ def merge_episodes_ffmpeg(
     trim_bounds: list[tuple[float, float] | None] | None = None,
     progress_cb=None,
 ) -> tuple[str, int]:
-    """Gabungkan semua episode yang sudah selesai dengan auto-trim, audio mastering & transisi."""
+    """Gabungkan semua episode dengan Auto Pro editing (blur BG, color pro, audio -16 LUFS, transisi, subtitle & BGM)."""
     sb = get_storyboard(sb_id)
     if not sb:
         raise ValueError("Storyboard tidak ditemukan.")
@@ -1314,17 +1351,41 @@ def merge_episodes_ffmpeg(
 
     ensure_dirs()
     out_path = os.path.join(SB_MERGED_DIR, f"{sb_id}_full.mp4")
-    style = (transition_style or sb.get("edit_transition") or "crossfade").strip().lower()
+    style = (transition_style or sb.get("edit_transition") or "auto").strip().lower()
+    c_grade = (sb.get("color_grade") or "auto").strip().lower()
+    blur_bg = sb.get("blur_bg", True)
+    merge_meta: dict = {}
     count = video_merge.merge_clips_uniform(
         files,
         out_path,
         aspect_ratio=sb.get("aspect_ratio") or "",
         transition_style=style,
+        color_grade=c_grade,
+        blur_bg=blur_bg,
         trim_bounds=trim_bounds,
         master_audio=True,
         normalize_audio=True,
+        meta_out=merge_meta,
         progress_cb=progress_cb,
     )
+    burn_sub = sb.get("burn_sub", True)
+    srt_text = ""
+    if burn_sub and any(it.get("dialog") for it in items):
+        fade_ov = 0.38 if video_merge._is_xfade_style(style) else 0.0
+        srt_text = video_merge.build_srt_from_episodes(
+            items, merge_meta.get("clip_durations") or [], fade_overlap=fade_ov
+        )
+    wm = str(sb.get("watermark") or "").strip()
+    if srt_text or wm:
+        if progress_cb:
+            progress_cb("💬 Memasang subtitle / watermark pro...")
+        video_merge.apply_subtitles_and_watermark(out_path, srt_text=srt_text, watermark=wm)
+
+    bgm_path = str(sb.get("bgm_path") or "").strip()
+    if bgm_path and os.path.isfile(bgm_path):
+        if progress_cb:
+            progress_cb("🎵 Mencampur musik latar dengan auto-ducking...")
+        video_merge.mix_bgm_ducking(out_path, bgm_path, bgm_volume=float(sb.get("bgm_volume") or 0.16))
     return out_path, count
 
 

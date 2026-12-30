@@ -907,6 +907,8 @@ def merge_project_ffmpeg(
         normalize_audio=not bool(proj.get("audio_loudnorm")),
         master_audio=not bool(proj.get("audio_loudnorm")),
         transition_style=style,
+        color_grade=(proj.get("color_grade") or "auto"),
+        blur_bg=proj.get("blur_bg", True),
         trim_bounds=trim_bounds,
         progress_cb=progress_cb,
     )
@@ -915,6 +917,12 @@ def merge_project_ffmpeg(
             progress_cb("💬 Memasang subtitle narasi ke video...")
         srt_text = generate_srt_from_segments(proj, trim_bounds=trim_bounds)
         _burn_srt_subtitles(out_path, srt_text)
+    wm = str(proj.get("watermark") or "").strip()
+    if wm:
+        video_merge.apply_subtitles_and_watermark(out_path, watermark=wm)
+    bgm_p = str(proj.get("bgm_path") or "").strip()
+    if bgm_p and os.path.isfile(bgm_p):
+        video_merge.mix_bgm_ducking(out_path, bgm_p, bgm_volume=float(proj.get("bgm_volume") or 0.14))
     os.makedirs(CFG.media_dir, exist_ok=True)
     media_name = f"narasi_{proj_id}.mp4"
     shutil.copy2(out_path, os.path.join(CFG.media_dir, media_name))
