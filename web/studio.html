@@ -490,8 +490,14 @@ select{text-overflow:ellipsis}
         <p class="sub">AI menyusun naskah episode yang saling terhubung, atau masukkan daftar episode Anda sendiri.</p>
 
         <div class="chips" id="sbModeChips" style="margin-bottom:10px">
-          <button type="button" class="chip active" data-v="ai" onclick="setSbCreateMode('ai')">✨ Susun Otomatis (AI)</button>
-          <button type="button" class="chip" data-v="manual" onclick="setSbCreateMode('manual')">✍️ Manual / Skrip Sendiri</button>
+          <button type="button" class="chip active" data-v="ai" onclick="setSbCreateMode('ai')">✨ Susun AI</button>
+          <button type="button" class="chip" data-v="manual" onclick="setSbCreateMode('manual')">✍️ Manual / Skrip</button>
+          <button type="button" class="chip" data-v="txt_ai" onclick="setSbCreateMode('txt_ai')">📄 Pecah Naskah AI</button>
+        </div>
+
+        <div style="margin-bottom:10px">
+          <button type="button" class="ghost mini" onclick="document.getElementById('sbScriptFile').click()" style="width:100%">📄 Upload File Naskah (.txt / .md / .pdf)</button>
+          <input id="sbScriptFile" type="file" accept=".txt,.md,.pdf,text/plain,application/pdf" hidden onchange="uploadSbScriptFile(this.files[0])">
         </div>
 
         <div id="sbTitleWrap" style="display:none">
@@ -556,6 +562,18 @@ select{text-overflow:ellipsis}
             </select>
           </div>
         </div>
+
+        <label class="lbl">Transisi AI antar Episode</label>
+        <select id="sbTrans">
+          <option value="new" selected>🎬 Scene Baru (Karakter Tetap Konsisten)</option>
+          <option value="lastframe">🖼 Sambung Frame Terakhir</option>
+          <option value="extend">🔗 Extend / Lanjut Langsung</option>
+        </select>
+
+        <label class="switch-row">
+          <input type="checkbox" id="sbAutoStartAfter">
+          <span>⚡ Langsung render otomatis semua episode setelah storyboard dibuat</span>
+        </label>
 
         <div style="margin-top:16px">
           <button id="sbCreateBtn" onclick="createStoryboard()" style="width:100%">✨ Buat Storyboard</button>
@@ -721,6 +739,7 @@ let activeVideoTask = null;
 let videoPollTimer = null;
 let sbCreateMode = 'ai';
 let currentSbId = '';
+let sbAutoPollTimer = null;
 let cachedMedia = [];
 let galFilter = 'all';
 
@@ -1029,14 +1048,27 @@ function setSbCreateMode(m){
   sbCreateMode = m;
   document.querySelectorAll('#sbModeChips .chip').forEach(c => c.classList.toggle('active', c.dataset.v === m));
   document.getElementById('sbTitleWrap').style.display = m === 'manual' ? 'block' : 'none';
-  document.getElementById('sbIdeaLbl').textContent = m === 'manual' ? 'Daftar / Blok Episode' : 'Ide Cerita / Premis Serial';
+  document.getElementById('sbIdeaLbl').textContent = m === 'manual' ? 'Daftar / Blok Episode' : (m === 'txt_ai' ? 'Naskah / Cerita Bebas (Akan Dipecah AI)' : 'Ide Cerita / Premis Serial');
+}
+async function uploadSbScriptFile(file){
+  if(!file) return;
+  const fd = new FormData();
+  fd.append('file', file);
+  try{
+    toast('Membaca file naskah...');
+    const res = await apiFetch('/studio/api/storyboards/upload-script', {method:'POST', body: fd});
+    document.getElementById('sbIdea').value = res.text || '';
+    if(sbCreateMode === 'ai') setSbCreateMode('manual');
+    toast('Naskah file berhasil dimuat!');
+  }catch(e){ toast('❌ ' + e.message); }
 }
 async function createStoryboard(){
   const idea = document.getElementById('sbIdea').value.trim();
   if(!idea){ toast('Isi ide cerita atau daftar episode terlebih dahulu.'); return; }
   const btn = document.getElementById('sbCreateBtn');
+  const autoStart = document.getElementById('sbAutoStartAfter').checked;
   btn.disabled = true;
-  btn.textContent = sbCreateMode === 'ai' ? '⏳ AI sedang menyusun naskah...' : '⏳ Menyimpan...';
+  btn.textContent = sbCreateMode === 'manual' ? '⏳ Menyimpan...' : '⏳ AI sedang menyusun naskah...';
   try{
     const sb = await apiFetch('/studio/api/storyboards', {
       method:'POST',
@@ -1050,11 +1082,15 @@ async function createStoryboard(){
         aspect_ratio: document.getElementById('sbAr').value,
         visual_style: document.getElementById('sbVStyle').value,
         video_style: document.getElementById('sbType').value,
+        transition: document.getElementById('sbTrans').value,
       })
     });
     toast('Storyboard "' + sb.title + '" dibuat!');
     currentSbId = sb.id;
     await loadStoryboards();
+    if(autoStart){
+      await renderSbAuto(sb.id);
+    }
   }catch(e){ toast('❌ ' + e.message); }
   finally{
     btn.disabled = false;
@@ -1085,11 +1121,10 @@ async function loadStoryboards(){
       `;
     }).join('');
     if(currentSbId){
-      const found = list.find(x => x.id === currentSbId);
-      if(found) renderSbDetail(found);
+      await openSbDetail(currentSbId, false);
     }else if(list[0]){
       currentSbId = list[0].id;
-      renderSbDetail(list[0]);
+      await openSbDetail(list[0].id, false);
     }
   }catch(e){}
 }
@@ -1106,15 +1141,62 @@ function renderSbDetail(sb){
   const box = document.getElementById('sbDetailBox');
   const eps = sb.episodes || [];
   const doneCnt = eps.filter(e => e.status === 'done').length;
+  const pendingCnt = eps.filter(e => e.status !== 'done').length;
+  const auto = sb.auto_job || {};
+  const isAutoRun = !!auto.running;
+  const autoPct = auto.total ? Math.min(99, Math.max(8, Math.round((auto.done / auto.total) * 100))) : 15;
+
+  clearTimeout(sbAutoPollTimer);
+  if(isAutoRun){
+    sbAutoPollTimer = setTimeout(() => {
+      if(currentSbId === sb.id) openSbDetail(sb.id, false);
+    }, 3500);
+  }
+
+  let autoBannerHtml = '';
+  if(isAutoRun){
+    autoBannerHtml = `
+      <div style="margin-top:12px;padding:13px;border-radius:14px;background:rgba(99,102,241,0.13);border:1px solid var(--line-hi)">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
+          <strong style="font-size:13.5px">⚡ ${esc(auto.phase || 'Render otomatis berjalan...')}</strong>
+          <button class="danger mini" onclick="cancelSbAuto('${esc(sb.id)}')">🛑 Stop Otomatis</button>
+        </div>
+        <div class="progress-wrap" style="max-width:100%;margin-top:10px"><div class="pbar"><i style="width:${autoPct}%"></i></div></div>
+        <div style="font-size:12px;color:var(--muted);margin-top:6px">Progres Batch: ${auto.done || 0}/${auto.total || 0} episode</div>
+      </div>
+    `;
+  }else if(pendingCnt > 0){
+    autoBannerHtml = `
+      <div style="margin-top:12px;padding:13px;border-radius:14px;background:rgba(16,185,129,0.08);border:1px solid rgba(16,185,129,0.3)">
+        <div style="display:flex;gap:12px;flex-wrap:wrap;margin-bottom:10px">
+          <label class="switch-row" style="margin:0;font-size:12.5px"><input type="checkbox" id="sbSkipFail" checked><span>⏭ Lewati otomatis jika ada ep gagal</span></label>
+          <label class="switch-row" style="margin:0;font-size:12.5px"><input type="checkbox" id="sbAutoMerge" checked><span>🎞 Otomatis Gabung Pro saat selesai</span></label>
+        </div>
+        <button onclick="renderSbAuto('${esc(sb.id)}')" style="width:100%">⚡ Render Otomatis Semua Sisa (${pendingCnt} Episode)</button>
+        ${auto.phase ? `<div style="font-size:12px;color:${auto.error?'#fca5a5':'var(--muted)'};margin-top:8px">${esc(auto.phase)}</div>` : ''}
+      </div>
+    `;
+  }else if(auto.merged_url){
+    const murl = normalizeMediaPath(auto.merged_url);
+    autoBannerHtml = `
+      <div style="margin-top:12px;padding:13px;border-radius:14px;background:rgba(16,185,129,0.1);border:1px solid rgba(16,185,129,0.35)">
+        <div style="font-weight:700;font-size:13.5px;margin-bottom:8px">🏁 ${esc(auto.phase || 'Film Pro Selesai!')}</div>
+        <video controls playsinline style="width:100%;max-height:340px;border-radius:12px" src="${esc(murl)}"></video>
+        <div style="margin-top:8px"><a class="btn mini" href="${esc(murl)}" download>⬇️ Download Film Gabungan</a></div>
+      </div>
+    `;
+  }
+
   box.innerHTML = `
     <div style="border-top:1px solid var(--line);padding-top:14px">
       <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap">
-        <div>
-          <strong style="font-size:16px">📖 ${esc(sb.title)}</strong>
+        <div style="min-width:0;flex:1">
+          <strong style="font-size:16px;overflow-wrap:anywhere">📖 ${esc(sb.title)}</strong>
           <div style="font-size:12px;color:var(--muted)">ID: <span class="mono">${esc(sb.id)}</span> · ${doneCnt}/${eps.length} episode selesai</div>
         </div>
         <button class="danger mini" onclick="deleteSb('${esc(sb.id)}')">🗑 Hapus</button>
       </div>
+      ${autoBannerHtml}
       <div style="margin-top:10px">
         ${eps.map(e => `
           <div class="ep-row">
@@ -1124,7 +1206,7 @@ function renderSbDetail(sb){
             </div>
             <div class="ep-actions">
               ${e.media_filename ? `<button class="ghost mini" onclick="openMediaPreview('/v1/media/${esc(e.media_filename)}','video','Ep ${e.num}')">▶ Putar</button>` : ''}
-              <button class="mini" onclick="renderSbEp('${esc(sb.id)}', ${e.num})">${e.status==='done'?'🔄 Ulang':'🎬 Render'}</button>
+              <button class="mini" onclick="renderSbEp('${esc(sb.id)}', ${e.num})" ${isAutoRun?'disabled':''}>${e.status==='done'?'🔄 Ulang':'🎬 Render'}</button>
             </div>
           </div>
         `).join('')}
@@ -1161,6 +1243,29 @@ function renderSbDetail(sb){
       ` : ''}
     </div>
   `;
+}
+async function renderSbAuto(sbId){
+  try{
+    const skipEl = document.getElementById('sbSkipFail');
+    const mergeEl = document.getElementById('sbAutoMerge');
+    toast('Memulai render otomatis semua episode...');
+    await apiFetch(`/studio/api/storyboards/${encodeURIComponent(sbId)}/render-auto`, {
+      method:'POST',
+      headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({
+        skip_on_fail: skipEl ? skipEl.checked : true,
+        auto_merge: mergeEl ? mergeEl.checked : true,
+      })
+    });
+    await openSbDetail(sbId, false);
+  }catch(e){ toast('❌ ' + e.message); }
+}
+async function cancelSbAuto(sbId){
+  try{
+    await apiFetch(`/studio/api/storyboards/${encodeURIComponent(sbId)}/render-auto/cancel`, {method:'POST'});
+    toast('Permintaan stop render otomatis dikirim.');
+    await openSbDetail(sbId, false);
+  }catch(e){ toast('❌ ' + e.message); }
 }
 async function renderSbEp(sbId, epNum){
   try{

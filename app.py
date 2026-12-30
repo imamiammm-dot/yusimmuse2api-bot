@@ -3553,12 +3553,82 @@ def studio_list_storyboards(_=Depends(studio_auth)):
     return {"storyboards": storyboard.list_storyboards(include_unowned=True)}
 
 
+_SB_AUTO_LOCK = threading.Lock()
+_SB_AUTO_JOBS: dict[str, dict] = {}
+
+
+def _sb_auto_snapshot(sb_id: str) -> dict:
+    with _SB_AUTO_LOCK:
+        st = _SB_AUTO_JOBS.get(sb_id)
+        if not st:
+            return {"running": False, "current_ep": None, "done": 0, "total": 0, "failed": [], "phase": "", "merged_url": "", "error": ""}
+        return {
+            "running": bool(st.get("running")),
+            "current_ep": st.get("current_ep"),
+            "done": int(st.get("done") or 0),
+            "total": int(st.get("total") or 0),
+            "failed": list(st.get("failed") or []),
+            "phase": str(st.get("phase") or ""),
+            "merged_url": str(st.get("merged_url") or ""),
+            "error": str(st.get("error") or ""),
+        }
+
+
+def _update_sb_episode_state(
+    sb_id: str,
+    ep_num: int,
+    status: str,
+    tid: str = "",
+    media_fn: str = "",
+    acc_id: str = "",
+):
+    cur = storyboard.get_storyboard(sb_id)
+    if not cur:
+        return
+    for ep in cur.get("episodes") or []:
+        if ep.get("num") == ep_num:
+            ep["status"] = status
+            if tid:
+                ep["task_id"] = tid
+            if media_fn:
+                ep["media_filename"] = media_fn
+            if acc_id:
+                ep["account_id"] = acc_id
+            break
+    if status == "done" and acc_id and not cur.get("pinned_account_id"):
+        cur["pinned_account_id"] = acc_id
+    storyboard.save_storyboard(cur)
+
+
 @app.get("/studio/api/storyboards/{sb_id}")
 def studio_get_storyboard(sb_id: str, _=Depends(studio_auth)):
     sb = storyboard.get_storyboard(sb_id)
     if not sb:
         raise HTTPException(404, "Storyboard tidak ditemukan")
-    return sb
+    out = dict(sb)
+    out["auto_job"] = _sb_auto_snapshot(sb_id)
+    return out
+
+
+@app.post("/studio/api/storyboards/upload-script")
+async def studio_upload_sb_script(request: Request, _=Depends(studio_auth)):
+    form = await request.form(max_files=2, max_fields=5)
+    fobj = form.get("file")
+    if not fobj or not hasattr(fobj, "read"):
+        raise HTTPException(400, "Pilih file .txt, .md, atau .pdf terlebih dahulu")
+    raw = await fobj.read()
+    fname = (getattr(fobj, "filename", "") or "").lower()
+    if fname.endswith(".pdf"):
+        txt = await asyncio.to_thread(storyboard.extract_pdf_text, raw)
+    else:
+        try:
+            txt = raw.decode("utf-8-sig")
+        except UnicodeDecodeError:
+            txt = raw.decode("latin-1", errors="replace")
+    txt = txt.strip()
+    if not txt:
+        raise HTTPException(400, "Isi file kosong atau tidak terbaca")
+    return {"text": txt}
 
 
 @app.delete("/studio/api/storyboards/{sb_id}")
@@ -3579,6 +3649,9 @@ async def studio_create_storyboard(payload: dict = Body(default={}), _=Depends(s
     ar = str(payload.get("aspect_ratio") or "9:16")
     vstyle = str(payload.get("visual_style") or "")
     vtype = str(payload.get("video_style") or "")
+    trans = str(payload.get("transition") or "new")
+    if trans not in ("new", "lastframe", "extend"):
+        trans = "new"
     title = str(payload.get("title") or "").strip()
     if mode == "manual":
         return await asyncio.to_thread(
@@ -3588,21 +3661,37 @@ async def studio_create_storyboard(payload: dict = Body(default={}), _=Depends(s
             duration=dur,
             aspect_ratio=ar,
             style="",
+            transition=trans,
             visual_style=vstyle,
         )
     api_base = f"http://127.0.0.1:{CFG.port}"
     hdrs = {"x-api-key": CFG.api_key} if CFG.api_key else {}
-    return await asyncio.to_thread(
-        storyboard.generate_storyboard_via_muse,
-        api_base,
-        hdrs,
-        prompt,
-        num_episodes=num_ep,
-        duration=dur,
-        aspect_ratio=ar,
-        visual_style=vstyle,
-        video_style=vtype,
-    )
+    if mode == "txt_ai":
+        sb = await asyncio.to_thread(
+            storyboard.analyze_txt_storyboard,
+            api_base,
+            hdrs,
+            prompt,
+            duration=dur,
+            aspect_ratio=ar,
+            visual_style=vstyle,
+        )
+    else:
+        sb = await asyncio.to_thread(
+            storyboard.generate_storyboard_via_muse,
+            api_base,
+            hdrs,
+            prompt,
+            num_episodes=num_ep,
+            duration=dur,
+            aspect_ratio=ar,
+            visual_style=vstyle,
+            video_style=vtype,
+        )
+    if sb and sb.get("transition") != trans:
+        sb["transition"] = trans
+        storyboard.save_storyboard(sb)
+    return sb
 
 
 @app.post("/studio/api/storyboards/{sb_id}/render/{ep_num}")
@@ -3613,31 +3702,159 @@ async def studio_render_sb_episode(sb_id: str, ep_num: int, _=Depends(studio_aut
     payload = await asyncio.to_thread(storyboard.build_episode_payload, sb, ep_num)
     req = VideoRequest(**payload)
     ref_images = await asyncio.to_thread(_prepare_reference_images, _video_references(req))
-
-    for e in sb.get("episodes") or []:
-        if e.get("num") == ep_num:
-            e["status"] = "processing"
-            break
-    storyboard.save_storyboard(sb)
+    _update_sb_episode_state(sb_id, ep_num, "processing")
 
     def _on_done(ok: bool, media_fn: str, acc_id: str, tid: str):
-        cur = storyboard.get_storyboard(sb_id)
-        if not cur:
-            return
-        for ep in cur.get("episodes") or []:
-            if ep.get("num") == ep_num:
-                ep["status"] = "done" if ok else "failed"
-                ep["task_id"] = tid
-                if media_fn:
-                    ep["media_filename"] = media_fn
-                if acc_id:
-                    ep["account_id"] = acc_id
-                break
-        if ok and acc_id and not cur.get("pinned_account_id"):
-            cur["pinned_account_id"] = acc_id
-        storyboard.save_storyboard(cur)
+        _update_sb_episode_state(sb_id, ep_num, "done" if ok else "failed", tid=tid, media_fn=media_fn, acc_id=acc_id)
 
     return _start_video_job(req, ref_images=ref_images, on_finished=_on_done)
+
+
+@app.post("/studio/api/storyboards/{sb_id}/render-auto")
+async def studio_render_sb_auto(sb_id: str, payload: dict = Body(default={}), _=Depends(studio_auth)):
+    sb = storyboard.get_storyboard(sb_id)
+    if not sb:
+        raise HTTPException(404, "Storyboard tidak ditemukan")
+    with _SB_AUTO_LOCK:
+        cur_job = _SB_AUTO_JOBS.get(sb_id)
+        if cur_job and cur_job.get("running"):
+            return {"ok": True, "auto_job": _sb_auto_snapshot(sb_id)}
+
+    pending_eps = [e["num"] for e in (sb.get("episodes") or []) if e.get("status") != "done"]
+    skip_on_fail = bool(payload.get("skip_on_fail", True))
+    auto_merge = bool(payload.get("auto_merge", False))
+    trans_style = str(payload.get("transition_style") or sb.get("edit_transition") or "auto")
+    c_grade = str(payload.get("color_grade") or sb.get("color_grade") or "auto")
+    burn_sub = bool(payload.get("burn_sub", sb.get("burn_sub", True)))
+    watermark = str(payload.get("watermark") or sb.get("watermark") or "").strip()[:48]
+
+    if not pending_eps:
+        return {"ok": True, "message": "Semua episode sudah selesai dirender.", "auto_job": _sb_auto_snapshot(sb_id)}
+
+    cancel_ev = threading.Event()
+    job_state = {
+        "running": True,
+        "cancel": cancel_ev,
+        "current_ep": pending_eps[0],
+        "done": 0,
+        "total": len(pending_eps),
+        "failed": [],
+        "phase": f"Menyiapkan render otomatis {len(pending_eps)} episode...",
+        "merged_url": "",
+        "error": "",
+    }
+    with _SB_AUTO_LOCK:
+        _SB_AUTO_JOBS[sb_id] = job_state
+
+    def _batch_worker():
+        try:
+            for idx, ep_num in enumerate(pending_eps):
+                if cancel_ev.is_set():
+                    job_state["phase"] = f"Dihentikan di Episode {ep_num}"
+                    return
+                job_state["current_ep"] = ep_num
+                job_state["phase"] = f"Merender otomatis Ep {ep_num} ({idx + 1}/{len(pending_eps)})..."
+                _update_sb_episode_state(sb_id, ep_num, "processing")
+
+                task = None
+                try:
+                    cur_sb = storyboard.get_storyboard(sb_id)
+                    if not cur_sb:
+                        job_state["error"] = "Storyboard dihapus"
+                        return
+                    ep_payload = storyboard.build_episode_payload(cur_sb, ep_num)
+                    req = VideoRequest(**ep_payload)
+                    ref_images = _prepare_reference_images(_video_references(req))
+                    kinds = _reference_kinds(ref_images)
+                    if (req.video_mode or "").strip().lower() in ("edit", "restyle", "编辑"):
+                        ref_images, kinds = videos_first(ref_images, kinds)
+                    prompt = build_video_prompt(req, kinds)
+                    task = store.create_task("video", req.prompt)
+                    tid = task["id"]
+                    store.update_task(tid, api_prompt=prompt, queue_elapsed=0.0, progress=10)
+                    timing = TaskTiming(store, tid)
+
+                    def _on_acq():
+                        timing.acquired()
+                        store.update_task(tid, progress=15)
+
+                    res, acc_id = _run_generation(
+                        prompt,
+                        "video",
+                        req.timeout or CFG.video_timeout,
+                        on_progress=lambda p: store.update_task(tid, progress=p),
+                        reference_images=ref_images,
+                        on_acquired=_on_acq,
+                        on_account=timing.account,
+                        on_queue=timing.queued,
+                        on_error=timing.error,
+                        stop_event=cancel_ev,
+                        preferred_id=getattr(req, "preferred_account_id", None),
+                    )
+                    vurl = media_url(res["filename"])
+                    store.update_task(
+                        tid,
+                        status="completed",
+                        progress=100,
+                        account=acc_id,
+                        **timing.finish(),
+                        url=vurl,
+                        video={"url": vurl},
+                        result={"url": vurl, "filename": res["filename"], "bytes": res["size"], "kind": res["kind"]},
+                    )
+                    _update_sb_episode_state(sb_id, ep_num, "done", tid=tid, media_fn=res["filename"], acc_id=acc_id)
+                    job_state["done"] += 1
+                except Exception as exc:  # noqa: BLE001
+                    if task:
+                        store.update_task(task["id"], status="cancelled" if cancel_ev.is_set() else "failed", error=str(exc))
+                    _update_sb_episode_state(sb_id, ep_num, "failed")
+                    if cancel_ev.is_set():
+                        job_state["phase"] = f"Dihentikan di Episode {ep_num}"
+                        return
+                    job_state["failed"].append(ep_num)
+                    if not skip_on_fail:
+                        job_state["error"] = f"Ep {ep_num} gagal: {exc}"
+                        job_state["phase"] = f"Terhenti di Episode {ep_num}"
+                        return
+
+            if auto_merge and not cancel_ev.is_set():
+                cur_sb = storyboard.get_storyboard(sb_id)
+                done_cnt = sum(1 for e in ((cur_sb or {}).get("episodes") or []) if e.get("status") == "done")
+                if cur_sb and done_cnt >= 2:
+                    job_state["phase"] = f"Menggabungkan {done_cnt} episode secara Pro..."
+                    cur_sb["edit_transition"] = trans_style
+                    cur_sb["color_grade"] = c_grade
+                    cur_sb["burn_sub"] = burn_sub
+                    cur_sb["watermark"] = watermark
+                    storyboard.save_storyboard(cur_sb)
+                    out_path, _ = storyboard.merge_episodes_ffmpeg(
+                        sb_id,
+                        transition_style=trans_style,
+                        progress_cb=lambda msg: job_state.update({"phase": msg}),
+                    )
+                    os.makedirs(CFG.media_dir, exist_ok=True)
+                    media_name = f"serial_{sb_id}.mp4"
+                    shutil.copy2(out_path, os.path.join(CFG.media_dir, media_name))
+                    job_state["merged_url"] = f"/v1/media/{media_name}"
+            job_state["phase"] = f"Selesai! {job_state['done']}/{job_state['total']} episode dirender."
+        except Exception as exc:  # noqa: BLE001
+            job_state["error"] = str(exc)
+            job_state["phase"] = f"Error: {exc}"
+        finally:
+            job_state["running"] = False
+
+    threading.Thread(target=_batch_worker, daemon=True).start()
+    return {"ok": True, "auto_job": _sb_auto_snapshot(sb_id)}
+
+
+@app.post("/studio/api/storyboards/{sb_id}/render-auto/cancel")
+def studio_cancel_sb_auto(sb_id: str, _=Depends(studio_auth)):
+    with _SB_AUTO_LOCK:
+        st = _SB_AUTO_JOBS.get(sb_id)
+        if st and st.get("running"):
+            st["cancel"].set()
+            st["phase"] = "Menghentikan proses berantai..."
+    return {"ok": True, "auto_job": _sb_auto_snapshot(sb_id)}
 
 
 @app.post("/studio/api/storyboards/{sb_id}/merge")

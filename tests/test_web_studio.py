@@ -40,7 +40,24 @@ if CFG.api_key:
 
 r_sbs = client.get("/studio/api/storyboards")
 assert r_sbs.status_code == 200 and "storyboards" in r_sbs.json()
-print("PASS: studio public access works without API key while /admin stays locked")
+
+# Storyboard manual create + upload-script + auto_job snapshot + delete
+r_up = client.post(
+    "/studio/api/storyboards/upload-script",
+    files=[("file", ("script.txt", b"Serial Uji\n1. Adegan satu\n2. Adegan dua", "text/plain"))],
+)
+assert r_up.status_code == 200 and "Adegan satu" in r_up.json().get("text", "")
+r_cr = client.post(
+    "/studio/api/storyboards",
+    json={"mode": "manual", "title": "Uji Auto", "prompt": "1. Adegan satu\n2. Adegan dua", "duration": 6, "aspect_ratio": "9:16"},
+)
+assert r_cr.status_code == 200
+sb_id = r_cr.json()["id"]
+r_det = client.get(f"/studio/api/storyboards/{sb_id}")
+assert r_det.status_code == 200 and "auto_job" in r_det.json()
+assert client.post(f"/studio/api/storyboards/{sb_id}/render-auto/cancel").status_code == 200
+assert client.delete(f"/studio/api/storyboards/{sb_id}").status_code == 200
+print("PASS: studio public access, storyboard auto_job/script upload, while /admin stays locked")
 
 # 3. Edit Video Pro endpoint (/studio/api/edit-pro) with real clip (tanpa x-api-key saat public)
 with tempfile.TemporaryDirectory() as tmp:
