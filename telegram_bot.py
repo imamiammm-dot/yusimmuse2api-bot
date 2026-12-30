@@ -43,6 +43,7 @@ import storyboard
 import video_merge
 import video_qc
 import vpn_ovpn
+import vpn_proxy_pool
 
 BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
 ALLOWED_USERS_RAW = os.environ.get("TELEGRAM_ALLOWED_USERS", "").strip()
@@ -1242,6 +1243,12 @@ def handle_ovpn_menu(chat_id: int, msg_id: int | None = None, edit_msg_id: int |
         "<i>Jika Auto-Reconnect aktif, VPN otomatis menyala lagi saat terputus atau sesudah laptop restart. Kirim file .ovpn untuk menambah profil.</i>"
     )
     rows = []
+    if up:
+        pass
+    rows.append([{
+        "text": "🌐 Multi-VPN Proxy (Pro / Banyak IP)",
+        "callback_data": "act:mvpn_menu",
+    }])
     rows.append([{
         "text": f"🔄 Auto-Reconnect: {'ON ✅' if auto_on else 'OFF ❌'}",
         "callback_data": "act:ovpn_auto_toggle",
@@ -1292,6 +1299,76 @@ def _handle_ovpn_document(chat_id: int, msg_id: int, doc: dict, caption: str):
         send_text(chat_id, f"❌ Gagal menyimpan file .ovpn: {exc}", reply_to=msg_id)
 
 
+def _mvpn_panel_content(check_ip: bool = False) -> tuple[str, dict]:
+    installed = vpn_proxy_pool.is_installed()
+    st = vpn_proxy_pool.get_status(check_ip=check_ip) if installed else {"installed": False, "ok": False, "slots": []}
+    slots = st.get("slots") or []
+    proxy_count = 0
+    total_acc = 0
+    try:
+        ar = requests.get(f"{API_BASE}/admin/accounts", headers=_auth_headers(), timeout=10)
+        if ar.ok:
+            accs = ar.json().get("accounts") or []
+            total_acc = len([a for a in accs if a.get("enabled", True)])
+            proxy_count = sum(1 for a in accs if a.get("enabled", True) and (a.get("proxy") or {}).get("server"))
+    except Exception:
+        pass
+
+    lines = [
+        "🌐 <b>Multi-VPN Proxy (ProtonVPN Pro)</b>\n",
+        f"• Helper Root: <b>{'✅ Terpasang' if installed else '⚠️ Belum terpasang'}</b>",
+        f"• Tunnel Proxy Aktif: <b>{sum(1 for s in slots if s.get('proxy_up'))}/{len(slots)} slot</b>",
+        f"• Akun Memakai Proxy: <b>{proxy_count}/{total_acc}</b>",
+    ]
+    if not installed or (not st.get("ok") and st.get("error")):
+        hint = html.escape(str(st.get("error") or vpn_proxy_pool.install_command_hint()))
+        lines.append(f"\n⚠️ <b>Setup sekali lewat terminal Linux:</b>\n<code>{hint}</code>")
+    elif slots:
+        lines.append("\n<b>Daftar Slot Aktif:</b>")
+        for s in slots:
+            icon = "🟢" if (s.get("vpn_up") and s.get("proxy_up")) else "🔴"
+            ip_tag = f" → IP <code>{html.escape(str(s['exit_ip']))}</code>" if s.get("exit_ip") else (
+                f" (err: {html.escape(str(s['ip_err']))})" if s.get("ip_err") else ""
+            )
+            lines.append(
+                f"{icon} <b>Slot {s['slot']}</b>: <code>{html.escape(str(s.get('profile') or '-'))}</code>\n"
+                f"    Proxy: <code>{html.escape(str(s.get('proxy_url') or ''))}</code>{ip_tag}"
+            )
+    else:
+        lines.append("\n<i>Belum ada tunnel Multi-VPN Proxy yang dinyalakan. Klik tombol di bawah untuk menyalakan 3 atau 4 server .ovpn berbeda sekaligus.</i>")
+
+    rows = [
+        [
+            {"text": "⚡ Nyalakan 3 Proxy", "callback_data": "mvpn:up:3"},
+            {"text": "⚡ Nyalakan 4 Proxy", "callback_data": "mvpn:up:4"},
+        ],
+        [
+            {"text": "🔄 Bagi Proxy ke Semua Akun", "callback_data": "mvpn:assign"},
+            {"text": "🧪 Cek IP Keluar", "callback_data": "mvpn:checkip"},
+        ],
+        [
+            {"text": "🧹 Kosongkan Proxy Akun", "callback_data": "mvpn:clear_acc"},
+            {"text": "⏹ Matikan Multi-VPN", "callback_data": "mvpn:down"},
+        ],
+        [
+            {"text": "🛡 Menu VPN", "callback_data": "act:ovpn_menu"},
+            {"text": "🏠 Menu Utama", "callback_data": "act:menu"},
+        ],
+    ]
+    return "\n".join(lines), {"inline_keyboard": rows}
+
+
+def handle_mvpn_menu(chat_id: int, msg_id: int | None = None, edit_msg_id: int | None = None, check_ip: bool = False):
+    if not _is_admin_ctx(chat_id):
+        send_text(chat_id, "⛔ Hanya admin yang dapat mengatur Multi-VPN Proxy.", reply_to=msg_id)
+        return
+    txt, markup = _mvpn_panel_content(check_ip=check_ip)
+    if edit_msg_id:
+        edit_text(chat_id, edit_msg_id, txt, reply_markup=markup, parse_mode="HTML")
+    else:
+        send_text(chat_id, txt, reply_to=msg_id, reply_markup=markup, parse_mode="HTML")
+
+
 def handle_proxy_menu(chat_id: int, msg_id: int | None = None, edit_msg_id: int | None = None):
     default_raw = os.environ.get("MUSE2API_DEFAULT_PROXY", "").strip()
     default_disp = _format_proxy_label(parse_proxy_string(default_raw)) if default_raw else "Belum diset"
@@ -1316,6 +1393,7 @@ def handle_proxy_menu(chat_id: int, msg_id: int | None = None, edit_msg_id: int 
     )
     markup = {
         "inline_keyboard": [
+            [{"text": "🌐 Multi-VPN Proxy (ProtonVPN Pro)", "callback_data": "act:mvpn_menu"}],
             [{"text": "🌐 Pasang Proxy Global (Semua Akun)", "callback_data": "act:proxy_set_all"}],
             [
                 {"text": "🎯 Pasang per Akun", "callback_data": "act:proxy_pick_acc"},
@@ -4165,6 +4243,56 @@ def _dispatch_callback(chat_id: int, msg_id: int | None, data: str):
             edit_text(chat_id, msg_id, f"❌ Gagal upload ke Google Drive: {exc}", reply_markup={"inline_keyboard": [[{"text": "☁️ Menu GDrive", "callback_data": "act:gdrive_menu"}]]})
     elif data == "act:ovpn_menu":
         handle_ovpn_menu(chat_id, edit_msg_id=msg_id)
+    elif data == "act:mvpn_menu":
+        handle_mvpn_menu(chat_id, edit_msg_id=msg_id)
+    elif data.startswith("mvpn:"):
+        if not _is_admin_ctx(chat_id):
+            return
+        parts = data.split(":")
+        action = parts[1] if len(parts) > 1 else ""
+        if action == "up":
+            cnt = int(parts[2]) if len(parts) > 2 else 3
+            edit_text(chat_id, msg_id, f"⚡ Menyalakan {cnt} tunnel Multi-VPN Proxy (sekitar 5–18 detik)...")
+            ok, res = vpn_proxy_pool.start_pool(count=cnt)
+            if ok:
+                txt, markup = _mvpn_panel_content(check_ip=True)
+                edit_text(chat_id, msg_id, txt, reply_markup=markup, parse_mode="HTML")
+            else:
+                edit_text(
+                    chat_id,
+                    msg_id,
+                    f"❌ Gagal menyalakan Multi-VPN Proxy:\n<code>{html.escape(str(res))}</code>",
+                    reply_markup={"inline_keyboard": [[{"text": "🔄 Kembali", "callback_data": "act:mvpn_menu"}]]},
+                    parse_mode="HTML",
+                )
+        elif action == "down":
+            edit_text(chat_id, msg_id, "⏹ Mematikan seluruh tunnel Multi-VPN Proxy...")
+            vpn_proxy_pool.stop_pool()
+            handle_mvpn_menu(chat_id, edit_msg_id=msg_id)
+        elif action == "checkip":
+            edit_text(chat_id, msg_id, "🧪 Mengecek IP keluar tiap slot Multi-VPN Proxy...")
+            handle_mvpn_menu(chat_id, edit_msg_id=msg_id, check_ip=True)
+        elif action in ("assign", "clear_acc"):
+            clear = action == "clear_acc"
+            edit_text(chat_id, msg_id, "🧹 Menghapus proxy semua akun..." if clear else "🔄 Membagikan proxy Multi-VPN merata ke seluruh akun...")
+            try:
+                stats = vpn_proxy_pool.assign_proxies_to_accounts(API_BASE, _auth_headers(), clear=clear)
+                msg = (
+                    f"{'🧹' if clear else '✅'} <b>Selesai</b>\n\n"
+                    f"• Diubah: <b>{stats['updated']}</b> akun\n"
+                    f"• Tetap/Sama: <b>{stats['unchanged']}</b> akun\n"
+                    f"• Sedang sibuk (dilewati): <b>{stats['skipped_busy']}</b> akun\n"
+                    f"• Gagal: <b>{stats['errors']}</b> akun"
+                )
+            except Exception as exc:
+                msg = f"❌ Gagal memperbarui proxy akun: {html.escape(str(exc))}"
+            edit_text(
+                chat_id,
+                msg_id,
+                msg,
+                reply_markup={"inline_keyboard": [[{"text": "🌐 Kembali ke Multi-VPN", "callback_data": "act:mvpn_menu"}]]},
+                parse_mode="HTML",
+            )
     elif data == "act:ovpn_upload":
         PENDING_ACTION[chat_id] = "ovpn_upload"
         edit_text(
