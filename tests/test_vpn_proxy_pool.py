@@ -134,7 +134,18 @@ def test_mvpn_profile_validation():
     assert mvpn_ctl.PROFILE_RE.match("us-ca-503.protonvpn.udp.ovpn")
     assert not mvpn_ctl.PROFILE_RE.match("../etc/passwd")
     assert not mvpn_ctl.PROFILE_RE.match("evil;rm.ovpn")
-    print("PASS: mvpn_ctl profile regex safety")
+    sample_route = (
+        "0.0.0.0/1 via 10.96.0.1 dev tun0\n"
+        "default via 192.168.100.1 dev wlx6070723343cc proto dhcp src 192.168.100.238 metric 600\n"
+        "default via 192.168.100.1 dev wlp2s0 proto dhcp src 192.168.100.28 metric 601\n"
+    )
+    orig_run = mvpn_ctl._run
+    mvpn_ctl._run = lambda cmd, **kw: type("P", (), {"returncode": 0, "stdout": sample_route})()
+    try:
+        assert mvpn_ctl._host_wan_route() == ("192.168.100.1", "wlx6070723343cc")
+    finally:
+        mvpn_ctl._run = orig_run
+    print("PASS: mvpn_ctl profile & host wan route safety")
 
 
 if __name__ == "__main__":

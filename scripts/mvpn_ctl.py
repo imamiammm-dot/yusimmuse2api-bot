@@ -105,6 +105,56 @@ def _tcp_alive(host: str, port: int) -> bool:
         return False
 
 
+def _host_wan_route() -> tuple[str, str] | None:
+    """Ambil gateway & interface fisik host (bukan tun/tap/mvpn) untuk keluar langsung ke internet."""
+    r = _run(["/usr/sbin/ip", "-4", "route", "show", "default"])
+    if r.returncode != 0:
+        return None
+    best = None
+    for line in (r.stdout or "").splitlines():
+        m_gw = re.search(r"\bvia\s+(\d+\.\d+\.\d+\.\d+)\b", line)
+        m_dev = re.search(r"\bdev\s+(\S+)\b", line)
+        if not m_gw or not m_dev:
+            continue
+        dev = m_dev.group(1)
+        if dev.startswith(("tun", "tap", "mvpn")):
+            continue
+        m_met = re.search(r"\bmetric\s+(\d+)\b", line)
+        metric = int(m_met.group(1)) if m_met else 0
+        cand = (metric, m_gw.group(1), dev)
+        if best is None or cand < best:
+            best = cand
+    return (best[1], best[2]) if best else None
+
+
+def _ensure_host_nat(wan_dev: str):
+    _run(["/usr/sbin/sysctl", "-w", "net.ipv4.ip_forward=1"], check=True)
+    for out_if in (wan_dev, "tun0"):
+        chk = _run(["/usr/sbin/iptables", "-t", "nat", "-C", "POSTROUTING", "-s", "10.201.0.0/16", "-o", out_if, "-j", "MASQUERADE"])
+        if chk.returncode != 0:
+            _run(["/usr/sbin/iptables", "-t", "nat", "-A", "POSTROUTING", "-s", "10.201.0.0/16", "-o", out_if, "-j", "MASQUERADE"])
+    for args in (
+        ["-s", "10.201.0.0/16", "-j", "ACCEPT"],
+        ["-d", "10.201.0.0/16", "-m", "state", "--state", "RELATED,ESTABLISHED", "-j", "ACCEPT"],
+    ):
+        chk = _run(["/usr/sbin/iptables", "-C", "FORWARD", *args])
+        if chk.returncode != 0:
+            _run(["/usr/sbin/iptables", "-A", "FORWARD", *args])
+
+
+def _ovpn_remote_ips(ovpn_path: str) -> list[str]:
+    ips: list[str] = []
+    try:
+        with open(ovpn_path, encoding="utf-8", errors="replace") as f:
+            for line in f:
+                m = re.match(r"^\s*remote\s+(\d+\.\d+\.\d+\.\d+)\b", line)
+                if m and m.group(1) not in ips:
+                    ips.append(m.group(1))
+    except Exception:
+        pass
+    return ips
+
+
 def cmd_down() -> dict:
     for slot in range(1, MAX_SLOTS + 1):
         _stop_slot(slot)
@@ -117,6 +167,14 @@ def _start_slot(slot: int, prof: str) -> dict:
     src_ovpn = os.path.join(OVPN_DIR, prof)
     if not os.path.isfile(src_ovpn):
         raise ValueError(f"Profil tidak ditemukan: {prof}")
+
+    wan = _host_wan_route()
+    if not wan:
+        raise RuntimeError("Gateway internet fisik host tidak ditemukan.")
+    wan_gw, wan_dev = wan
+    _ensure_host_nat(wan_dev)
+    for rip in _ovpn_remote_ips(src_ovpn):
+        _run(["/usr/sbin/ip", "route", "replace", f"{rip}/32", "via", wan_gw, "dev", wan_dev])
 
     _stop_slot(slot)
     os.makedirs(RUN_DIR, exist_ok=True)
@@ -139,6 +197,7 @@ def _start_slot(slot: int, prof: str) -> dict:
     _run(["/usr/sbin/ip", "link", "set", h_if, "up"], check=True)
     _run(["/usr/sbin/ip", "netns", "exec", ns, "/usr/sbin/ip", "addr", "add", f"{n_ip}/30", "dev", n_if], check=True)
     _run(["/usr/sbin/ip", "netns", "exec", ns, "/usr/sbin/ip", "link", "set", n_if, "up"], check=True)
+    _run(["/usr/sbin/ip", "netns", "exec", ns, "/usr/sbin/ip", "route", "replace", "default", "via", h_ip, "dev", n_if], check=True)
 
     clean_ovpn = os.path.join(RUN_DIR, f"slot{slot}.ovpn")
     _sanitize_ovpn(src_ovpn, clean_ovpn, prof)
@@ -162,8 +221,14 @@ def _start_slot(slot: int, prof: str) -> dict:
             break
         time.sleep(0.5)
     if not tun_ip:
+        tail = ""
+        if os.path.isfile(ovpn_log):
+            try:
+                tail = " | " + " / ".join(open(ovpn_log, encoding="utf-8", errors="replace").read().splitlines()[-4:])
+            except Exception:
+                pass
         _stop_slot(slot)
-        raise RuntimeError(f"Slot {slot} ({prof}) gagal connect OpenVPN dalam 18 detik.")
+        raise RuntimeError(f"Slot {slot} ({prof}) gagal connect OpenVPN dalam 18 detik.{tail}")
 
     proxy_pid = os.path.join(RUN_DIR, f"proxy{slot}.pid")
     proxy_log_path = os.path.join(RUN_DIR, f"slot{slot}.proxy.log")
