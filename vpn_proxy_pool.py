@@ -204,16 +204,22 @@ def get_status(check_ip: bool = False) -> dict:
             if not slot.get("proxy_up"):
                 return
             purl = slot.get("proxy_url")
-            try:
-                r = requests.get(
-                    "https://api.ipify.org?format=json",
-                    proxies={"http": purl, "https": purl},
-                    timeout=6,
-                )
-                if r.status_code == 200:
-                    slot["exit_ip"] = r.json().get("ip")
-            except Exception as exc:
-                slot["ip_err"] = str(exc)[:60]
+            last_exc = None
+            for ip_url in ("https://checkip.amazonaws.com", "https://api.ipify.org?format=json"):
+                try:
+                    r = requests.get(
+                        ip_url,
+                        proxies={"http": purl, "https": purl},
+                        timeout=8,
+                    )
+                    if r.status_code == 200:
+                        txt = r.text.strip()
+                        slot["exit_ip"] = r.json().get("ip") if txt.startswith("{") else txt
+                        return
+                except Exception as exc:
+                    last_exc = exc
+            if last_exc is not None:
+                slot["ip_err"] = str(last_exc)[:60]
 
         with ThreadPoolExecutor(max_workers=min(len(slots), 6)) as pool:
             list(pool.map(_probe, slots))
@@ -226,9 +232,9 @@ def _profile_region_key(name: str) -> str:
     return m.group(1) if m else low.split(".", 1)[0]
 
 
-def choose_diverse_profiles(count: int, exclude: set[str] | None = None) -> list[str]:
+def choose_diverse_profiles(count: int, exclude: set[str] | None = None, limit_max: bool = True) -> list[str]:
     """Pilih N profil .ovpn beragam wilayah/kota agar tidak menumpuk di server yang sama."""
-    count = max(1, min(MAX_SLOTS, int(count)))
+    count = max(1, min(MAX_SLOTS, int(count)) if limit_max else int(count))
     profiles = vpn_ovpn.list_profiles()
     if not profiles:
         return []
@@ -259,13 +265,17 @@ def choose_diverse_profiles(count: int, exclude: set[str] | None = None) -> list
 
 
 def start_pool(count: int = 3, profiles: list[str] | None = None) -> tuple[bool, dict | str]:
+    target = max(1, min(MAX_SLOTS, int(count)))
     main_state = vpn_ovpn.get_state()
     main_up, _ = vpn_ovpn.is_connected()
     excl = {main_state.get("last_profile")} if (main_up and main_state.get("last_profile")) else set()
-    chosen = list(profiles) if profiles else choose_diverse_profiles(count, exclude=excl)
-    if not chosen:
+    if profiles:
+        chosen = list(profiles)[:MAX_SLOTS]
+        return _run_ctl("up", *chosen, timeout=120)
+    candidates = choose_diverse_profiles(max(target * 3, 12), exclude=excl, limit_max=False)
+    if not candidates:
         return False, "Tidak ada file .ovpn di data/ovpn/."
-    return _run_ctl("up", *chosen[:MAX_SLOTS], timeout=60)
+    return _run_ctl("up", "--target", str(target), *candidates, timeout=180)
 
 
 def stop_pool() -> tuple[bool, dict | str]:

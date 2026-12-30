@@ -145,7 +145,22 @@ def test_mvpn_profile_validation():
         assert mvpn_ctl._host_wan_route() == ("192.168.100.1", "wlx6070723343cc")
     finally:
         mvpn_ctl._run = orig_run
-    print("PASS: mvpn_ctl profile & host wan route safety")
+
+    # Uji fallback kandidat saat profil pertama gagal
+    orig_down, orig_start = mvpn_ctl.cmd_down, mvpn_ctl._start_slot
+    mvpn_ctl.cmd_down = lambda: {"ok": True, "slots": []}
+    def fake_start(slot, prof):
+        if prof == "bad.ovpn":
+            raise RuntimeError("timeout")
+        return {"slot": slot, "profile": prof, "vpn_up": True, "proxy_up": True}
+    mvpn_ctl._start_slot = fake_start
+    try:
+        up_res = mvpn_ctl.cmd_up(["--target", "2", "a.ovpn", "bad.ovpn", "c.ovpn", "d.ovpn"])
+        assert [s["profile"] for s in up_res["slots"]] == ["a.ovpn", "c.ovpn"], up_res
+        assert [s["slot"] for s in up_res["slots"]] == [1, 2], up_res
+    finally:
+        mvpn_ctl.cmd_down, mvpn_ctl._start_slot = orig_down, orig_start
+    print("PASS: mvpn_ctl profile, host wan route & fallback target")
 
 
 if __name__ == "__main__":

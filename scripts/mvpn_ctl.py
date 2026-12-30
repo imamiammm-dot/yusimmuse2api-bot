@@ -207,6 +207,7 @@ def _start_slot(slot: int, prof: str) -> dict:
         [
             "/usr/sbin/ip", "netns", "exec", ns,
             OVPN_BIN, "--config", clean_ovpn,
+            "--server-poll-timeout", "5",
             "--daemon", "--writepid", ovpn_pid, "--log", ovpn_log,
         ],
         timeout=15,
@@ -214,7 +215,7 @@ def _start_slot(slot: int, prof: str) -> dict:
     )
 
     tun_ip = None
-    deadline = time.time() + 18
+    deadline = time.time() + 22
     while time.time() < deadline:
         tun_ip = _slot_tun_ip(slot)
         if tun_ip:
@@ -228,7 +229,7 @@ def _start_slot(slot: int, prof: str) -> dict:
             except Exception:
                 pass
         _stop_slot(slot)
-        raise RuntimeError(f"Slot {slot} ({prof}) gagal connect OpenVPN dalam 18 detik.{tail}")
+        raise RuntimeError(f"Slot {slot} ({prof}) gagal connect OpenVPN dalam 22 detik.{tail}")
 
     proxy_pid = os.path.join(RUN_DIR, f"proxy{slot}.pid")
     proxy_log_path = os.path.join(RUN_DIR, f"slot{slot}.proxy.log")
@@ -265,14 +266,39 @@ def _start_slot(slot: int, prof: str) -> dict:
     return {**meta, "vpn_up": True, "proxy_up": proxy_ok}
 
 
-def cmd_up(profiles: list[str]) -> dict:
-    if not profiles or len(profiles) > MAX_SLOTS:
-        raise ValueError(f"Jumlah profil harus 1..{MAX_SLOTS}")
+def cmd_up(args: list[str]) -> dict:
+    target = 0
+    profiles: list[str] = []
+    i = 0
+    while i < len(args):
+        if args[i] == "--target" and i + 1 < len(args):
+            target = max(1, min(MAX_SLOTS, int(args[i + 1])))
+            i += 2
+            continue
+        profiles.append(args[i])
+        i += 1
+    if not profiles:
+        raise ValueError(f"Daftar profil kosong; butuh 1..{MAX_SLOTS}")
+    if target <= 0:
+        target = min(MAX_SLOTS, len(profiles))
     cmd_down()
-    slots = []
-    for idx, prof in enumerate(profiles, 1):
-        slots.append(_start_slot(idx, os.path.basename(prof)))
-    return {"ok": True, "slots": slots}
+    slots: list[dict] = []
+    errors: list[str] = []
+    slot_num = 1
+    for prof in profiles:
+        if len(slots) >= target:
+            break
+        try:
+            slots.append(_start_slot(slot_num, os.path.basename(prof)))
+            slot_num += 1
+        except Exception as exc:
+            errors.append(str(exc)[:180])
+    if len(slots) < target:
+        if not slots:
+            raise RuntimeError(errors[-1] if errors else "Semua kandidat OpenVPN gagal tersambung.")
+        # Tetap laporkan slot yang berhasil menyala beserta catatan fallback.
+        return {"ok": True, "slots": slots, "warnings": errors}
+    return {"ok": True, "slots": slots, **({"warnings": errors} if errors else {})}
 
 
 def cmd_status() -> dict:
