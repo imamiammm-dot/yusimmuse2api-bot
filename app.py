@@ -56,6 +56,7 @@ from engine import (ESSENTIAL_COOKIES, MAX_REFERENCE_IMAGE_BYTES,
                     MuseModelRefusalError, RefImageSafetyError, reference_kind)
 from engine import MuseDeliveryError, MuseProxyError, MuseQuotaExhaustedError, MuseServiceBusyError, MuseSessionUnavailable
 import shutil
+import tempfile
 from store import (
     EPHEMERAL_AUTH_COOKIES,
     Store,
@@ -68,6 +69,8 @@ from generation_timing import QueuePolicy, QueueSettings, TaskTiming
 from proxy import normalize_server, request_proxy_context, split_proxy_url
 from thumbnails import (VIDEO_FORMATS, ThumbnailUnavailable, clear_thumbnail,
                         source_version, video_thumbnail)
+import storyboard
+import video_merge
 import video_qc
 
 import sys
@@ -2174,12 +2177,16 @@ async def images_edits(request: Request, _=Depends(auth)):
 
 
 # ------------------------- 生视频（异步任务） -------------------------
-@app.post("/v1/videos")
-@app.post("/v1/videos/generations")
-async def create_video(req: VideoRequest, request: Request, _=Depends(auth)):
-    owner_id, include_unowned = _owner_scope(request)
-    ref_images = await asyncio.to_thread(
-        _prepare_reference_images, _video_references(req))
+def _start_video_job(
+    req: VideoRequest,
+    owner_id: int | None = None,
+    include_unowned: bool = True,
+    ref_images: list[str] | None = None,
+    on_finished=None,
+) -> dict:
+    """Jalankan job render video di thread background dan kembalikan metadata task."""
+    if ref_images is None:
+        ref_images = _prepare_reference_images(_video_references(req))
     kinds = _reference_kinds(ref_images)
     if (req.video_mode or "").strip().lower() in ("edit", "restyle", "编辑"):
         ref_images, kinds = videos_first(ref_images, kinds)
@@ -2202,35 +2209,47 @@ async def create_video(req: VideoRequest, request: Request, _=Depends(auth)):
         try:
             def prog_cb(p):
                 store.update_task(tid, progress=p)
-            res, acc_id = _run_generation(prompt, "video", timeout, on_progress=prog_cb,
-                                          reference_images=ref_images, on_acquired=_on_acquired, on_account=timing.account,
-                on_queue=timing.queued, on_error=timing.error,
+            res, acc_id = _run_generation(
+                prompt, "video", timeout, on_progress=prog_cb,
+                reference_images=ref_images, on_acquired=_on_acquired,
+                on_account=timing.account, on_queue=timing.queued, on_error=timing.error,
                 owner_id=owner_id, include_unowned=include_unowned,
-                stop_event=stop_ev, preferred_id=getattr(req, "preferred_account_id", None))
+                stop_event=stop_ev, preferred_id=getattr(req, "preferred_account_id", None),
+            )
             vurl = media_url(res["filename"])
-            store.update_task(tid, status="completed", progress=100, account=acc_id,
-                              motion_qc=res.get("motion_qc"),
-                              duration_qc=res.get("duration_qc"),
-                              **timing.finish(),
-                              url=vurl,
-                              video={"url": vurl},
-                              result={"url": vurl,
-                                      "filename": res["filename"],
-                                      "bytes": res["size"], "kind": res["kind"]})
+            store.update_task(
+                tid, status="completed", progress=100, account=acc_id,
+                motion_qc=res.get("motion_qc"), duration_qc=res.get("duration_qc"),
+                **timing.finish(), url=vurl, video={"url": vurl},
+                result={"url": vurl, "filename": res["filename"], "bytes": res["size"], "kind": res["kind"]},
+            )
+            if on_finished:
+                on_finished(True, res["filename"], acc_id, tid)
         except MuseCancelledError as exc:
-            store.update_task(tid, status="cancelled",
-                              **timing.finish(), error=str(exc))
+            store.update_task(tid, status="cancelled", **timing.finish(), error=str(exc))
+            if on_finished:
+                on_finished(False, "", "", tid)
         except Exception as exc:  # noqa: BLE001
             st = "cancelled" if stop_ev.is_set() else "failed"
-            store.update_task(tid, status=st,
-                              **timing.finish(), error=str(exc))
+            store.update_task(tid, status=st, **timing.finish(), error=str(exc))
+            if on_finished:
+                on_finished(False, "", "", tid)
         finally:
             with _TASK_STOP_LOCK:
                 _TASK_STOP_EVENTS.pop(tid, None)
 
     threading.Thread(target=worker, daemon=True).start()
-    return {"id": task["id"], "task_id": task["id"], "object": "video.task", "status": "queued",
+    return {"id": tid, "task_id": tid, "object": "video.task", "status": "queued",
             "progress": 10, "created_at": task["created_at"]}
+
+
+@app.post("/v1/videos")
+@app.post("/v1/videos/generations")
+async def create_video(req: VideoRequest, request: Request, _=Depends(auth)):
+    owner_id, include_unowned = _owner_scope(request)
+    ref_images = await asyncio.to_thread(
+        _prepare_reference_images, _video_references(req))
+    return _start_video_job(req, owner_id=owner_id, include_unowned=include_unowned, ref_images=ref_images)
 
 
 @app.post("/v1/videos/{task_id}/cancel")
@@ -3343,11 +3362,11 @@ def clear_tasks(payload: dict = Body(default={}), _=Depends(auth)):
     return {"removed": store.clear_tasks(int(payload.get("keep") or 0))}
 
 
-@app.get("/admin/media")
-def admin_media(_=Depends(auth)):
+def _list_media_items() -> list[dict]:
     d = CFG.media_dir
     items = []
     if os.path.isdir(d):
+        from urllib.parse import quote
         for name in os.listdir(d):
             p = os.path.join(d, name)
             if not os.path.isfile(p):
@@ -3358,10 +3377,15 @@ def admin_media(_=Depends(auth)):
             item = {"name": name, "url": media_url(name), "bytes": stat.st_size,
                     "mtime": int(stat.st_mtime), "kind": "video" if is_video else "image"}
             if is_video:
-                from urllib.parse import quote
                 item["thumbnail_url"] = f"/v1/media/{quote(name, safe='')}/thumbnail?v={source_version(stat)}"
             items.append(item)
     items.sort(key=lambda x: x["mtime"], reverse=True)
+    return items
+
+
+@app.get("/admin/media")
+def admin_media(_=Depends(auth)):
+    items = _list_media_items()
     return {"media": items, "count": len(items)}
 
 
@@ -3419,14 +3443,236 @@ def _admin_html() -> str:
                 "<code>/v1/videos</code></p></body>")
 
 
+def _studio_html() -> str:
+    p = os.path.join(BASE_DIR, "web", "studio.html")
+    try:
+        with open(p, encoding="utf-8") as f:
+            return f.read()
+    except OSError:
+        return ("<!doctype html><meta charset=utf-8><body style='background:#060811;"
+                "color:#f1f5f9;font-family:system-ui;padding:40px'>"
+                "<h2>Yusim AI Studio</h2><p>File studio.html belum ditemukan.</p></body>")
+
+
 @app.get("/", response_class=HTMLResponse)
-def index():
+def index(request: Request):
+    host = (request.headers.get("x-forwarded-host") or request.headers.get("host") or "").lower()
+    if "yusim.my.id" in host:
+        return HTMLResponse(_studio_html(), headers={"Cache-Control": "no-store, no-cache, must-revalidate", "Pragma": "no-cache"})
     return HTMLResponse(_admin_html(), headers={"Cache-Control": "no-store, no-cache, must-revalidate", "Pragma": "no-cache"})
+
+
+@app.get("/studio", response_class=HTMLResponse)
+def studio_page():
+    return HTMLResponse(_studio_html(), headers={"Cache-Control": "no-store, no-cache, must-revalidate", "Pragma": "no-cache"})
 
 
 @app.get("/admin", response_class=HTMLResponse)
 def admin_page():
     return HTMLResponse(_admin_html(), headers={"Cache-Control": "no-store, no-cache, must-revalidate", "Pragma": "no-cache"})
+
+
+# ------------------------- Web Studio API -------------------------
+@app.get("/studio/api/overview")
+def studio_overview(_=Depends(auth)):
+    accs = store.list_accounts()
+    ok_cnt = sum(1 for a in accs if a.get("ok") and a.get("enabled", True))
+    tasks = store.list_tasks(50)
+    running_cnt = sum(1 for t in tasks if t.get("status") in ("queued", "processing", "pending", "running", "in_progress"))
+    media = _list_media_items()
+    return {
+        "accounts_total": len(accs),
+        "accounts_ok": ok_cnt,
+        "running_tasks": running_cnt,
+        "media_count": len(media),
+        "media": media[:60],
+    }
+
+
+@app.get("/studio/api/storyboards")
+def studio_list_storyboards(_=Depends(auth)):
+    return {"storyboards": storyboard.list_storyboards(include_unowned=True)}
+
+
+@app.get("/studio/api/storyboards/{sb_id}")
+def studio_get_storyboard(sb_id: str, _=Depends(auth)):
+    sb = storyboard.get_storyboard(sb_id)
+    if not sb:
+        raise HTTPException(404, "Storyboard tidak ditemukan")
+    return sb
+
+
+@app.delete("/studio/api/storyboards/{sb_id}")
+def studio_delete_storyboard(sb_id: str, _=Depends(auth)):
+    if not storyboard.delete_storyboard(sb_id):
+        raise HTTPException(404, "Storyboard tidak ditemukan")
+    return {"ok": True}
+
+
+@app.post("/studio/api/storyboards")
+async def studio_create_storyboard(payload: dict = Body(default={}), _=Depends(auth)):
+    mode = str(payload.get("mode") or "ai").strip().lower()
+    prompt = str(payload.get("prompt") or "").strip()
+    if not prompt:
+        raise HTTPException(400, "Ide cerita / daftar episode tidak boleh kosong")
+    num_ep = max(2, min(12, int(payload.get("num_episodes") or 4)))
+    dur = max(4, min(30, int(payload.get("duration") or 10)))
+    ar = str(payload.get("aspect_ratio") or "9:16")
+    vstyle = str(payload.get("visual_style") or "")
+    vtype = str(payload.get("video_style") or "")
+    title = str(payload.get("title") or "").strip()
+    if mode == "manual":
+        return await asyncio.to_thread(
+            storyboard.create_manual_storyboard,
+            title=title or "Serial Web",
+            episodes_text=prompt,
+            duration=dur,
+            aspect_ratio=ar,
+            style="",
+            visual_style=vstyle,
+        )
+    api_base = f"http://127.0.0.1:{CFG.port}"
+    hdrs = {"x-api-key": CFG.api_key} if CFG.api_key else {}
+    return await asyncio.to_thread(
+        storyboard.generate_storyboard_via_muse,
+        api_base,
+        hdrs,
+        prompt,
+        num_episodes=num_ep,
+        duration=dur,
+        aspect_ratio=ar,
+        visual_style=vstyle,
+        video_style=vtype,
+    )
+
+
+@app.post("/studio/api/storyboards/{sb_id}/render/{ep_num}")
+async def studio_render_sb_episode(sb_id: str, ep_num: int, _=Depends(auth)):
+    sb = storyboard.get_storyboard(sb_id)
+    if not sb:
+        raise HTTPException(404, "Storyboard tidak ditemukan")
+    payload = await asyncio.to_thread(storyboard.build_episode_payload, sb, ep_num)
+    req = VideoRequest(**payload)
+    ref_images = await asyncio.to_thread(_prepare_reference_images, _video_references(req))
+
+    for e in sb.get("episodes") or []:
+        if e.get("num") == ep_num:
+            e["status"] = "processing"
+            break
+    storyboard.save_storyboard(sb)
+
+    def _on_done(ok: bool, media_fn: str, acc_id: str, tid: str):
+        cur = storyboard.get_storyboard(sb_id)
+        if not cur:
+            return
+        for ep in cur.get("episodes") or []:
+            if ep.get("num") == ep_num:
+                ep["status"] = "done" if ok else "failed"
+                ep["task_id"] = tid
+                if media_fn:
+                    ep["media_filename"] = media_fn
+                if acc_id:
+                    ep["account_id"] = acc_id
+                break
+        if ok and acc_id and not cur.get("pinned_account_id"):
+            cur["pinned_account_id"] = acc_id
+        storyboard.save_storyboard(cur)
+
+    return _start_video_job(req, ref_images=ref_images, on_finished=_on_done)
+
+
+@app.post("/studio/api/storyboards/{sb_id}/merge")
+async def studio_merge_storyboard(sb_id: str, payload: dict = Body(default={}), _=Depends(auth)):
+    sb = storyboard.get_storyboard(sb_id)
+    if not sb:
+        raise HTTPException(404, "Storyboard tidak ditemukan")
+    sb["edit_transition"] = str(payload.get("transition_style") or sb.get("edit_transition") or "auto")
+    sb["color_grade"] = str(payload.get("color_grade") or sb.get("color_grade") or "auto")
+    if "burn_sub" in payload:
+        sb["burn_sub"] = bool(payload["burn_sub"])
+    if "watermark" in payload:
+        sb["watermark"] = str(payload.get("watermark") or "").strip()[:48]
+    storyboard.save_storyboard(sb)
+
+    out_path, count = await asyncio.to_thread(
+        storyboard.merge_episodes_ffmpeg,
+        sb_id,
+        transition_style=sb["edit_transition"],
+    )
+    os.makedirs(CFG.media_dir, exist_ok=True)
+    media_name = f"serial_{sb_id}.mp4"
+    shutil.copy2(out_path, os.path.join(CFG.media_dir, media_name))
+    return {"ok": True, "url": f"/v1/media/{media_name}", "filename": media_name, "count": count}
+
+
+@app.post("/studio/api/edit-pro")
+async def studio_edit_pro(request: Request, _=Depends(auth)):
+    form = await request.form(max_files=24, max_fields=30)
+    tmp_dir = tempfile.mkdtemp(prefix="m2a_webedit_")
+    try:
+        vid_paths: list[str] = []
+        for idx, vf in enumerate(form.getlist("videos")):
+            if not vf or not hasattr(vf, "read"):
+                continue
+            raw = await vf.read()
+            if not raw:
+                continue
+            ext = os.path.splitext(getattr(vf, "filename", "") or "clip.mp4")[1].lower()
+            if ext not in (".mp4", ".mov", ".mkv", ".webm", ".m4v"):
+                ext = ".mp4"
+            p = os.path.join(tmp_dir, f"in_{idx:03d}{ext}")
+            with open(p, "wb") as f:
+                f.write(raw)
+            vid_paths.append(p)
+        if not vid_paths:
+            raise HTTPException(400, "Minimal unggah 1 file video.")
+
+        bgm_path = ""
+        bgm_field = form.get("bgm")
+        if bgm_field and hasattr(bgm_field, "read"):
+            raw_b = await bgm_field.read()
+            if raw_b:
+                bext = os.path.splitext(getattr(bgm_field, "filename", "") or "bgm.mp3")[1].lower() or ".mp3"
+                bgm_path = os.path.join(tmp_dir, f"bgm{bext}")
+                with open(bgm_path, "wb") as bf:
+                    bf.write(raw_b)
+
+        aspect_ratio = str(form.get("aspect_ratio") or "")
+        try:
+            speed = float(form.get("speed") or 1.0)
+        except ValueError:
+            speed = 1.0
+        color_grade = str(form.get("color_grade") or "auto")
+        transition_style = str(form.get("transition_style") or "auto")
+        trim_range = video_merge.parse_time_range(str(form.get("trim_range") or ""))
+        watermark = str(form.get("watermark") or "").strip()[:48]
+
+        os.makedirs(CFG.media_dir, exist_ok=True)
+        media_name = f"vedit_web_{int(time.time())}_{uuid.uuid4().hex[:6]}.mp4"
+        out_path = os.path.join(CFG.media_dir, media_name)
+
+        count = await asyncio.to_thread(
+            video_merge.edit_video_pro,
+            vid_paths,
+            out_path,
+            aspect_ratio=aspect_ratio,
+            speed=speed,
+            trim_range=trim_range,
+            color_grade=color_grade,
+            blur_bg=True,
+            transition_style=transition_style,
+            bgm_path=bgm_path,
+            watermark=watermark,
+        )
+        return {
+            "ok": True,
+            "url": f"/v1/media/{media_name}",
+            "filename": media_name,
+            "count": count,
+            "bytes": os.path.getsize(out_path) if os.path.isfile(out_path) else 0,
+        }
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
 

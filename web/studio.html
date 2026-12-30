@@ -1,0 +1,1275 @@
+<!doctype html>
+<html lang="id">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Yusim Studio · AI Video, Gambar & Edit Pro</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet">
+<style>
+:root{
+  --bg:#060811;
+  --bg-elev:rgba(15,20,36,0.72);
+  --bg-card:rgba(18,24,43,0.78);
+  --bg-soft:rgba(255,255,255,0.04);
+  --line:rgba(255,255,255,0.09);
+  --line-hi:rgba(129,140,248,0.45);
+  --text:#f1f5f9;
+  --muted:#94a3b8;
+  --dim:#64748b;
+  --accent:#6366f1;
+  --accent-2:#ec4899;
+  --cyan:#06b6d4;
+  --ok:#10b981;
+  --warn:#f59e0b;
+  --err:#ef4444;
+  --radius:18px;
+  --radius-sm:12px;
+  --shadow:0 20px 50px rgba(0,0,0,0.45);
+}
+*{box-sizing:border-box}
+html,body{margin:0;padding:0;min-height:100%;background:var(--bg);color:var(--text);font-family:'Plus Jakarta Sans',system-ui,-apple-system,Segoe UI,Roboto,sans-serif;-webkit-font-smoothing:antialiased}
+body::before,body::after{
+  content:"";position:fixed;inset:auto;pointer-events:none;z-index:0;border-radius:50%;filter:blur(110px);opacity:.26;
+}
+body::before{width:540px;height:540px;top:-160px;left:-140px;background:radial-gradient(circle,#6366f1,transparent 70%)}
+body::after{width:520px;height:520px;bottom:-180px;right:-140px;background:radial-gradient(circle,#ec4899,transparent 70%)}
+.mesh-cyan{position:fixed;top:35%;left:55%;width:420px;height:420px;border-radius:50%;background:radial-gradient(circle,#06b6d4,transparent 70%);filter:blur(120px);opacity:.12;pointer-events:none;z-index:0}
+
+.wrap{position:relative;z-index:1;max-width:1280px;margin:0 auto;padding:0 20px 72px}
+
+/* Topbar */
+header{
+  position:sticky;top:0;z-index:30;
+  backdrop-filter:blur(20px);-webkit-backdrop-filter:blur(20px);
+  background:rgba(6,8,17,0.72);border-bottom:1px solid var(--line);
+}
+.topbar{
+  max-width:1280px;margin:0 auto;padding:12px 20px;
+  display:flex;align-items:center;justify-content:space-between;gap:14px;flex-wrap:wrap;
+}
+.brand{display:flex;align-items:center;gap:11px;text-decoration:none;color:var(--text)}
+.brand-mark{
+  width:38px;height:38px;border-radius:12px;display:grid;place-items:center;
+  background:linear-gradient(135deg,#6366f1,#ec4899);
+  box-shadow:0 8px 24px rgba(99,102,241,0.38);font-weight:800;font-size:18px;letter-spacing:-.5px;
+}
+.brand-txt strong{font-size:17px;font-weight:800;letter-spacing:-.02em;display:block;line-height:1.15}
+.brand-txt span{font-size:11.5px;color:var(--muted);display:block}
+.top-actions{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.pill{
+  display:inline-flex;align-items:center;gap:7px;padding:7px 13px;border-radius:999px;
+  font-size:12.5px;font-weight:600;background:var(--bg-soft);border:1px solid var(--line);color:var(--text);
+}
+.dot{width:8px;height:8px;border-radius:50%;background:var(--dim);box-shadow:0 0 8px currentColor}
+.dot.ok{background:var(--ok);color:var(--ok)}
+.dot.warn{background:var(--warn);color:var(--warn)}
+.dot.err{background:var(--err);color:var(--err)}
+
+/* Buttons & inputs */
+button,.btn{
+  appearance:none;border:none;cursor:pointer;font-family:inherit;font-weight:600;font-size:13.5px;
+  border-radius:12px;padding:10px 16px;color:#fff;
+  background:linear-gradient(135deg,#6366f1,#8b5cf6);
+  box-shadow:0 8px 22px rgba(99,102,241,0.28);transition:transform .15s,box-shadow .15s,opacity .15s,background .15s;
+  display:inline-flex;align-items:center;justify-content:center;gap:8px;text-decoration:none;
+}
+button:hover,.btn:hover{transform:translateY(-1px);box-shadow:0 12px 28px rgba(99,102,241,0.38)}
+button:active,.btn:active{transform:translateY(0)}
+button:disabled{opacity:.48;cursor:not-allowed;transform:none}
+button.ghost,.btn.ghost{
+  background:var(--bg-soft);border:1px solid var(--line);color:var(--text);box-shadow:none;
+}
+button.ghost:hover,.btn.ghost:hover{background:rgba(255,255,255,0.08);border-color:rgba(255,255,255,0.18);box-shadow:none}
+button.pink{background:linear-gradient(135deg,#ec4899,#8b5cf6);box-shadow:0 8px 24px rgba(236,72,153,0.3)}
+button.danger{background:rgba(239,68,68,0.16);border:1px solid rgba(239,68,68,0.4);color:#fca5a5;box-shadow:none}
+button.mini,.btn.mini{padding:7px 12px;font-size:12.5px;border-radius:10px}
+
+input[type=text],input[type=password],input[type=number],textarea,select{
+  width:100%;background:rgba(7,10,20,0.85);color:var(--text);
+  border:1px solid var(--line);border-radius:12px;padding:11px 14px;font-family:inherit;font-size:14px;
+  outline:none;transition:border-color .15s,box-shadow .15s;
+}
+input:focus,textarea:focus,select:focus{border-color:var(--line-hi);box-shadow:0 0 0 3px rgba(99,102,241,0.16)}
+textarea{resize:vertical;min-height:112px;line-height:1.55}
+label.lbl{display:block;font-size:12px;font-weight:700;text-transform:uppercase;letter-spacing:.06em;color:var(--muted);margin:14px 0 7px}
+
+/* Hero */
+.hero{
+  margin:24px 0 22px;padding:28px;border-radius:24px;
+  background:linear-gradient(135deg,rgba(99,102,241,0.16),rgba(236,72,153,0.10) 55%,rgba(6,182,212,0.10));
+  border:1px solid rgba(255,255,255,0.11);backdrop-filter:blur(18px);
+  display:flex;align-items:center;justify-content:space-between;gap:24px;flex-wrap:wrap;
+  box-shadow:var(--shadow);
+}
+.hero h1{margin:0 0 8px;font-size:clamp(24px,3.2vw,34px);font-weight:800;letter-spacing:-.03em;line-height:1.15}
+.grad-txt{background:linear-gradient(90deg,#a5b4fc,#f472b6,#67e8f9);-webkit-background-clip:text;background-clip:text;color:transparent}
+.hero p{margin:0;color:var(--muted);max-width:650px;font-size:14.5px;line-height:1.6}
+.hero-stats{display:flex;gap:12px;flex-wrap:wrap}
+.stat-box{
+  min-width:110px;padding:12px 16px;border-radius:16px;background:rgba(7,10,20,0.58);border:1px solid var(--line);
+}
+.stat-box b{display:block;font-size:20px;font-weight:800;letter-spacing:-.02em}
+.stat-box span{font-size:11.5px;color:var(--muted)}
+
+/* Nav tabs */
+.nav-pills{
+  display:flex;gap:8px;overflow-x:auto;padding:4px 2px 14px;margin-bottom:14px;scrollbar-width:none;
+}
+.nav-pills::-webkit-scrollbar{display:none}
+.tab-btn{
+  flex:0 0 auto;background:var(--bg-card);border:1px solid var(--line);color:var(--muted);
+  border-radius:14px;padding:11px 17px;font-size:13.5px;font-weight:700;box-shadow:none;
+}
+.tab-btn:hover{color:var(--text);border-color:rgba(255,255,255,0.2);transform:none;box-shadow:none}
+.tab-btn.active{
+  color:#fff;border-color:rgba(129,140,248,0.65);
+  background:linear-gradient(135deg,rgba(99,102,241,0.34),rgba(236,72,153,0.24));
+  box-shadow:0 8px 24px rgba(99,102,241,0.22);
+}
+
+/* Panels & Grid */
+.panel{display:none;animation:fadeUp .22s ease}
+.panel.active{display:block}
+@keyframes fadeUp{from{opacity:0;transform:translateY(6px)}to{opacity:1;transform:none}}
+
+.grid-2{display:grid;grid-template-columns:1.12fr .88fr;gap:20px;align-items:start}
+@media(max-width:960px){.grid-2{grid-template-columns:1fr}}
+
+.card{
+  background:var(--bg-card);border:1px solid var(--line);border-radius:var(--radius);
+  padding:22px;backdrop-filter:blur(16px);box-shadow:0 12px 32px rgba(0,0,0,0.32);
+}
+.card h2{margin:0 0 6px;font-size:18px;font-weight:800;letter-spacing:-.01em}
+.sub{font-size:13px;color:var(--muted);margin:0 0 14px;line-height:1.5}
+
+/* Option Chips */
+.chips{display:flex;flex-wrap:wrap;gap:8px}
+.chip{
+  padding:7px 12px;border-radius:10px;font-size:12.5px;font-weight:600;
+  background:var(--bg-soft);border:1px solid var(--line);color:var(--muted);cursor:pointer;transition:.15s;
+  box-shadow:none;
+}
+.chip:hover{color:var(--text);border-color:rgba(255,255,255,0.22);transform:none;box-shadow:none}
+.chip.active{
+  color:#fff;background:rgba(99,102,241,0.26);border-color:#818cf8;box-shadow:0 0 0 1px rgba(129,140,248,0.35);
+}
+
+.row-2{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+.row-3{display:grid;grid-template-columns:repeat(3,1fr);gap:10px}
+@media(max-width:600px){.row-2,.row-3{grid-template-columns:1fr}}
+
+/* Upload Dropzone */
+.dropzone{
+  border:1.5px dashed rgba(129,140,248,0.4);border-radius:14px;padding:16px;text-align:center;
+  background:rgba(99,102,241,0.05);cursor:pointer;transition:.15s;font-size:13px;color:var(--muted);
+}
+.dropzone:hover,.dropzone.drag{border-color:#a5b4fc;background:rgba(99,102,241,0.12);color:var(--text)}
+.thumbs{display:flex;gap:8px;flex-wrap:wrap;margin-top:10px}
+.thumb-item{
+  position:relative;width:64px;height:64px;border-radius:10px;overflow:hidden;border:1px solid var(--line);background:#000;
+}
+.thumb-item img{width:100%;height:100%;object-fit:cover}
+.thumb-item button{
+  position:absolute;top:2px;right:2px;width:20px;height:20px;padding:0;border-radius:50%;font-size:11px;
+  background:rgba(0,0,0,0.75);box-shadow:none;
+}
+
+/* Preview stage */
+.stage{
+  min-height:340px;border-radius:16px;background:rgba(6,8,17,0.82);border:1px solid var(--line);
+  display:flex;flex-direction:column;align-items:center;justify-content:center;padding:18px;text-align:center;position:relative;overflow:hidden;
+}
+.stage img,.stage video{max-width:100%;max-height:480px;border-radius:12px;box-shadow:0 12px 32px rgba(0,0,0,0.55)}
+.progress-wrap{width:100%;max-width:340px;margin-top:14px}
+.pbar{height:8px;border-radius:999px;background:rgba(255,255,255,0.09);overflow:hidden}
+.pbar > i{display:block;height:100%;width:10%;background:linear-gradient(90deg,#6366f1,#ec4899,#06b6d4);transition:width .35s ease}
+.status-msg{margin-top:10px;font-size:13px;color:var(--muted)}
+
+/* Storyboard & Media cards */
+.sb-list,.media-grid{display:grid;gap:14px}
+.sb-list{grid-template-columns:repeat(auto-fill,minmax(280px,1fr))}
+.media-grid{grid-template-columns:repeat(auto-fill,minmax(220px,1fr))}
+.sb-card,.m-card{
+  background:rgba(10,14,26,0.76);border:1px solid var(--line);border-radius:15px;padding:15px;
+  transition:border-color .15s,transform .15s;
+}
+.sb-card:hover,.m-card:hover{border-color:var(--line-hi);transform:translateY(-2px)}
+.m-thumb{
+  width:100%;aspect-ratio:16/10;border-radius:10px;background:#04060d;overflow:hidden;margin-bottom:10px;
+  display:grid;place-items:center;cursor:pointer;position:relative;
+}
+.m-thumb img,.m-thumb video{width:100%;height:100%;object-fit:cover}
+.m-badge{
+  position:absolute;top:8px;left:8px;padding:3px 8px;border-radius:999px;font-size:11px;font-weight:700;
+  background:rgba(6,8,17,0.78);border:1px solid var(--line);backdrop-filter:blur(8px);
+}
+.ep-row{
+  display:flex;align-items:center;justify-content:space-between;gap:10px;
+  padding:11px 13px;border-radius:12px;background:rgba(255,255,255,0.03);border:1px solid var(--line);margin-top:8px;
+}
+
+.queue-item{
+  display:flex;align-items:center;justify-content:space-between;gap:10px;
+  padding:9px 12px;border-radius:10px;background:rgba(255,255,255,0.04);border:1px solid var(--line);margin-top:6px;font-size:13px;
+}
+
+/* Modal */
+.modal-back{
+  position:fixed;inset:0;z-index:80;background:rgba(4,6,14,0.76);backdrop-filter:blur(10px);
+  display:none;align-items:center;justify-content:center;padding:20px;
+}
+.modal-back.open{display:flex}
+.modal{
+  width:100%;max-width:460px;background:#0e1426;border:1px solid var(--line-hi);border-radius:20px;
+  padding:24px;box-shadow:0 24px 64px rgba(0,0,0,0.65);
+}
+.modal h3{margin:0 0 8px;font-size:19px}
+.toast{
+  position:fixed;bottom:22px;right:22px;z-index:90;padding:12px 18px;border-radius:13px;
+  background:#11182c;border:1px solid var(--line-hi);color:#fff;font-size:13.5px;font-weight:600;
+  box-shadow:0 16px 36px rgba(0,0,0,0.55);transform:translateY(20px);opacity:0;pointer-events:none;transition:.2s;
+}
+.toast.show{transform:none;opacity:1}
+.mono{font-family:'JetBrains Mono',monospace;font-size:12px}
+.switch-row{display:flex;align-items:center;gap:10px;margin-top:12px;font-size:13.5px;color:var(--muted);cursor:pointer}
+.switch-row input{width:auto;accent-color:#6366f1;transform:scale(1.15)}
+</style>
+</head>
+<body>
+<div class="mesh-cyan"></div>
+
+<header>
+  <div class="topbar">
+    <a class="brand" href="/">
+      <div class="brand-mark">Y</div>
+      <div class="brand-txt">
+        <strong>Yusim AI Studio</strong>
+        <span>yusim.my.id · Gambar, Video, Storyboard &amp; Edit Pro</span>
+      </div>
+    </a>
+    <div class="top-actions">
+      <div class="pill" id="svcPill"><span class="dot" id="svcDot"></span><span id="svcTxt">Cek status...</span></div>
+      <button class="ghost mini" onclick="openKeyModal()" id="keyBtn">🔑 Hubungkan API Key</button>
+      <a class="btn ghost mini" href="/admin">⚙️ Admin Panel</a>
+    </div>
+  </div>
+</header>
+
+<div class="wrap">
+  <section class="hero">
+    <div>
+      <h1>Ciptakan Video &amp; Visual AI <span class="grad-txt">Profesional</span></h1>
+      <p>Semua fitur studio kreatif dalam satu web modern: buat gambar berkualitas tinggi, render video dengan kontrol gaya &amp; suara, susun serial storyboard otomatis, dan edit video dengan Smart Blur BG serta Audio Mastering -16 LUFS.</p>
+    </div>
+    <div class="hero-stats">
+      <div class="stat-box"><b id="stAcc">-</b><span>Akun Aktif</span></div>
+      <div class="stat-box"><b id="stQueue">-</b><span>Proses Antrean</span></div>
+      <div class="stat-box"><b id="stMedia">-</b><span>Total Karya</span></div>
+    </div>
+  </section>
+
+  <nav class="nav-pills" role="tablist">
+    <button class="tab-btn active" data-tab="video" onclick="switchTab('video')">🎬 Buat Video</button>
+    <button class="tab-btn" data-tab="image" onclick="switchTab('image')">🎨 Buat Gambar</button>
+    <button class="tab-btn" data-tab="storyboard" onclick="switchTab('storyboard')">📖 Storyboard &amp; Serial</button>
+    <button class="tab-btn" data-tab="vedit" onclick="switchTab('vedit')">✂️ Edit Video Pro</button>
+    <button class="tab-btn" data-tab="gallery" onclick="switchTab('gallery')">🖼 Galeri Karya</button>
+  </nav>
+
+  <!-- TAB: VIDEO -->
+  <section class="panel active" id="tab-video">
+    <div class="grid-2">
+      <div class="card">
+        <h2>🎬 Studio Video AI</h2>
+        <p class="sub">Atur durasi, rasio layar, gaya visual, suara pengisi/narator, serta foto atau video referensi.</p>
+
+        <label class="lbl">Deskripsi / Prompt Video</label>
+        <textarea id="vPrompt" placeholder="Contoh: Seekor kucing oranye memakai jaket denim berjalan di jalanan kota Jakarta saat matahari terbenam, kamera sinematik mengikuti dari depan..."></textarea>
+
+        <label class="lbl">Gaya Visual</label>
+        <div class="chips" id="vStyleChips">
+          <button type="button" class="chip active" data-v="">✨ Auto</button>
+          <button type="button" class="chip" data-v="2d">🎨 2D Kartun</button>
+          <button type="button" class="chip" data-v="anime">🌸 Anime</button>
+          <button type="button" class="chip" data-v="3d">🧊 3D CGI</button>
+          <button type="button" class="chip" data-v="real">📷 Realistis</button>
+          <button type="button" class="chip" data-v="clay">🧱 Claymation</button>
+          <button type="button" class="chip" data-v="pixel">👾 Pixel Art</button>
+          <button type="button" class="chip" data-v="comic">✏️ Komik</button>
+        </div>
+
+        <div class="row-2">
+          <div>
+            <label class="lbl">Durasi</label>
+            <div class="chips" id="vDurChips">
+              <button type="button" class="chip" data-v="6">6d</button>
+              <button type="button" class="chip active" data-v="10">10d</button>
+              <button type="button" class="chip" data-v="15">15d</button>
+              <button type="button" class="chip" data-v="20">20d</button>
+              <button type="button" class="chip" data-v="30">30d</button>
+            </div>
+          </div>
+          <div>
+            <label class="lbl">Mode Video</label>
+            <div class="chips" id="vModeChips">
+              <button type="button" class="chip active" data-v="">Normal</button>
+              <button type="button" class="chip" data-v="edit">Edit Video</button>
+              <button type="button" class="chip" data-v="extend">Extend</button>
+            </div>
+          </div>
+        </div>
+
+        <label class="lbl">Rasio Layar</label>
+        <div class="chips" id="vArChips">
+          <button type="button" class="chip active" data-v="9:16">9:16 (TikTok/Reels)</button>
+          <button type="button" class="chip" data-v="16:9">16:9 (YouTube)</button>
+          <button type="button" class="chip" data-v="1:1">1:1</button>
+          <button type="button" class="chip" data-v="21:9">21:9</button>
+          <button type="button" class="chip" data-v="4:3">4:3</button>
+          <button type="button" class="chip" data-v="3:4">3:4</button>
+        </div>
+
+        <label class="lbl">Karakteristik Suara / Vokal</label>
+        <div class="row-3">
+          <select id="vVoiceGender">
+            <option value="">Suara: Bebas (Auto)</option>
+            <option value="Laki-laki">Laki-laki</option>
+            <option value="Perempuan">Perempuan</option>
+          </select>
+          <select id="vVoiceAge">
+            <option value="">Usia: Bebas</option>
+            <option value="Anak-anak (5-11 thn)">Anak-anak</option>
+            <option value="Remaja (13-19 thn)">Remaja</option>
+            <option value="Dewasa muda (20-35 thn)">Dewasa Muda</option>
+            <option value="Dewasa (36-55 thn)">Dewasa</option>
+            <option value="Lansia (60+ thn)">Lansia</option>
+          </select>
+          <select id="vVoiceAccent">
+            <option value="">Logat: Bebas</option>
+            <option value="Indonesia Baku">Indonesia Baku</option>
+            <option value="Logat Jawa">Logat Jawa</option>
+            <option value="Logat Sunda">Logat Sunda</option>
+            <option value="Logat Betawi">Logat Betawi</option>
+            <option value="Logat Melayu">Logat Melayu</option>
+            <option value="Inggris (English)">English</option>
+            <option value="Jepang (Japanese)">Japanese</option>
+          </select>
+        </div>
+
+        <label class="lbl">Foto / Video Referensi (Maks 5)</label>
+        <div class="dropzone" onclick="document.getElementById('vRefInput').click()">
+          📎 Klik atau seret gambar/video referensi ke sini
+          <input id="vRefInput" type="file" accept="image/*,video/*" multiple hidden onchange="handleRefFiles(this.files, 'video')">
+        </div>
+        <div class="thumbs" id="vRefThumbs"></div>
+        <label class="switch-row">
+          <input type="checkbox" id="vCharRef">
+          <span>Gunakan foto hanya sebagai referensi tokoh/gaya (bukan frame pertama)</span>
+        </label>
+
+        <div style="margin-top:18px;display:flex;gap:10px;flex-wrap:wrap">
+          <button id="vGenBtn" onclick="startVideoGen()" style="flex:1">🎬 Buat Video Sekarang</button>
+          <button id="vCancelBtn" class="danger" style="display:none" onclick="cancelActiveVideo()">🛑 Stop Render</button>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>📺 Hasil Render Video</h2>
+        <p class="sub">Progres render diperbarui otomatis dari server secara langsung.</p>
+        <div class="stage" id="vStage">
+          <div style="color:var(--dim);font-size:14px">Belum ada video dirender di sesi ini.</div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- TAB: IMAGE -->
+  <section class="panel" id="tab-image">
+    <div class="grid-2">
+      <div class="card">
+        <h2>🎨 Studio Gambar AI</h2>
+        <p class="sub">Buat ilustrasi baru atau edit gambar yang sudah ada dengan referensi visual.</p>
+
+        <label class="lbl">Prompt Gambar</label>
+        <textarea id="iPrompt" placeholder="Contoh: Poster kopi susu gula aren estetik di atas meja kayu minimalis, pencahayaan pagi hari, fotografi iklan ultra detail..."></textarea>
+
+        <label class="lbl">Preset Cepat</label>
+        <div class="chips" style="margin-bottom:6px">
+          <button type="button" class="chip" onclick="appendImgStyle('cinematic photography, 8k ultra detailed, natural lighting')">📷 Foto 8K</button>
+          <button type="button" class="chip" onclick="appendImgStyle('anime style, vibrant colors, crisp lineart')">🌸 Anime</button>
+          <button type="button" class="chip" onclick="appendImgStyle('2D flat cartoon illustration, bold clean outlines')">🎨 Kartun 2D</button>
+          <button type="button" class="chip" onclick="appendImgStyle('minimalist luxury commercial product shot, studio softbox')">✨ Produk Iklan</button>
+        </div>
+
+        <label class="lbl">Rasio Gambar</label>
+        <div class="chips" id="iArChips">
+          <button type="button" class="chip active" data-v="1:1">1:1</button>
+          <button type="button" class="chip" data-v="16:9">16:9</button>
+          <button type="button" class="chip" data-v="9:16">9:16</button>
+          <button type="button" class="chip" data-v="4:3">4:3</button>
+          <button type="button" class="chip" data-v="3:4">3:4</button>
+        </div>
+
+        <label class="lbl">Foto Referensi / Bahan Edit (Opsional)</label>
+        <div class="dropzone" onclick="document.getElementById('iRefInput').click()">
+          🖼 Klik untuk unggah gambar referensi (maks 5)
+          <input id="iRefInput" type="file" accept="image/*" multiple hidden onchange="handleRefFiles(this.files, 'image')">
+        </div>
+        <div class="thumbs" id="iRefThumbs"></div>
+
+        <div style="margin-top:18px">
+          <button id="iGenBtn" class="pink" onclick="startImageGen()" style="width:100%">🎨 Buat Gambar Sekarang</button>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>🖼 Pratinjau Gambar</h2>
+        <p class="sub">Klik gambar untuk mengunduh atau langsung jadikan referensi video.</p>
+        <div class="stage" id="iStage">
+          <div style="color:var(--dim);font-size:14px">Hasil gambar akan muncul di sini.</div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- TAB: STORYBOARD -->
+  <section class="panel" id="tab-storyboard">
+    <div class="grid-2">
+      <div class="card">
+        <h2>📖 Buat Storyboard / Serial Baru</h2>
+        <p class="sub">AI menyusun naskah episode yang saling terhubung, atau masukkan daftar episode Anda sendiri.</p>
+
+        <div class="chips" id="sbModeChips" style="margin-bottom:10px">
+          <button type="button" class="chip active" data-v="ai" onclick="setSbCreateMode('ai')">✨ Susun Otomatis (AI)</button>
+          <button type="button" class="chip" data-v="manual" onclick="setSbCreateMode('manual')">✍️ Manual / Skrip Sendiri</button>
+        </div>
+
+        <div id="sbTitleWrap" style="display:none">
+          <label class="lbl">Judul Serial</label>
+          <input type="text" id="sbTitle" placeholder="Contoh: Petualangan Pak RT">
+        </div>
+
+        <label class="lbl" id="sbIdeaLbl">Ide Cerita / Premis Serial</label>
+        <textarea id="sbIdea" placeholder="Contoh: Kisah lucu dua sahabat membuka warung kopi tengah malam yang selalu kedatangan pelanggan unik..."></textarea>
+
+        <div class="row-3">
+          <div>
+            <label class="lbl">Jumlah Ep</label>
+            <select id="sbNum">
+              <option value="3">3 Episode</option>
+              <option value="4" selected>4 Episode</option>
+              <option value="5">5 Episode</option>
+              <option value="6">6 Episode</option>
+            </select>
+          </div>
+          <div>
+            <label class="lbl">Durasi/Ep</label>
+            <select id="sbDur">
+              <option value="6">6 detik</option>
+              <option value="10" selected>10 detik</option>
+              <option value="15">15 detik</option>
+              <option value="20">20 detik</option>
+              <option value="30">30 detik</option>
+            </select>
+          </div>
+          <div>
+            <label class="lbl">Rasio</label>
+            <select id="sbAr">
+              <option value="9:16" selected>9:16</option>
+              <option value="16:9">16:9</option>
+              <option value="1:1">1:1</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="row-2">
+          <div>
+            <label class="lbl">Gaya Visual</label>
+            <select id="sbVStyle">
+              <option value="">Auto (AI Menentukan)</option>
+              <option value="2d">2D Kartun</option>
+              <option value="anime">Anime</option>
+              <option value="3d">3D CGI / Pixar</option>
+              <option value="real">Realistis Sinematik</option>
+              <option value="clay">Claymation</option>
+              <option value="comic">Komik</option>
+            </select>
+          </div>
+          <div>
+            <label class="lbl">Jenis Video</label>
+            <select id="sbType">
+              <option value="">Bebas</option>
+              <option value="Story telling narasi (suara pencerita + visual ilustrasi)">Story Telling Narasi</option>
+              <option value="Film pendek sinematik">Film Pendek</option>
+              <option value="Animasi kartun / komedi">Animasi / Komedi</option>
+              <option value="Iklan / promosi produk">Iklan Produk</option>
+            </select>
+          </div>
+        </div>
+
+        <div style="margin-top:16px">
+          <button id="sbCreateBtn" onclick="createStoryboard()" style="width:100%">✨ Buat Storyboard</button>
+        </div>
+      </div>
+
+      <div class="card">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:10px">
+          <h2 style="margin:0">📚 Daftar &amp; Kontrol Storyboard</h2>
+          <button class="ghost mini" onclick="loadStoryboards()">🔄 Muat Ulang</button>
+        </div>
+        <div id="sbListBox" class="sb-list"></div>
+        <div id="sbDetailBox" style="margin-top:14px"></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- TAB: EDIT VIDEO PRO -->
+  <section class="panel" id="tab-vedit">
+    <div class="grid-2">
+      <div class="card">
+        <h2>✂️ Edit Video Pro (Otomatis)</h2>
+        <p class="sub">Enhancement otomatis aktif: <b>Smart Blur Background</b> (anti garis hitam), <b>Color Grading Pro</b>, <b>Noise Reduction</b>, &amp; <b>Audio Mastering -16 LUFS</b>.</p>
+
+        <label class="lbl">1. Unggah Video Sumber (1 atau beberapa MP4/MOV)</label>
+        <div class="dropzone" onclick="document.getElementById('edVidInput').click()">
+          📹 Klik untuk pilih 1 atau lebih file video dari perangkat Anda
+          <input id="edVidInput" type="file" accept="video/*" multiple hidden onchange="addEditVideos(this.files)">
+        </div>
+        <div id="edClipList" style="margin-top:8px"></div>
+
+        <div class="row-2">
+          <div>
+            <label class="lbl">Rasio Output</label>
+            <select id="edAr">
+              <option value="">Auto (Ikuti Klip 1)</option>
+              <option value="9:16">9:16 Vertikal (Blur BG Otomatis)</option>
+              <option value="16:9">16:9 Landscape</option>
+              <option value="1:1">1:1 Persegi</option>
+            </select>
+          </div>
+          <div>
+            <label class="lbl">Kecepatan</label>
+            <select id="edSpeed">
+              <option value="0.75">0.75x (Slow Motion)</option>
+              <option value="1" selected>1.0x Normal</option>
+              <option value="1.25">1.25x Agak Cepat</option>
+              <option value="1.5">1.5x Cepat</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="row-2">
+          <div>
+            <label class="lbl">Tone Warna</label>
+            <select id="edTone">
+              <option value="auto" selected>✨ Auto Pro (Tajam &amp; Seimbang)</option>
+              <option value="vivid">🌈 Cerah &amp; Vivid</option>
+              <option value="warm">☀️ Hangat Sinematik</option>
+              <option value="dramatic">🎬 Kontras Dramatis</option>
+              <option value="vintage">🎞 Film Hangat / Vintage</option>
+              <option value="off">Asli Tanpa Filter</option>
+            </select>
+          </div>
+          <div>
+            <label class="lbl">Transisi Gabung (Multi-Klip)</label>
+            <select id="edTrans">
+              <option value="auto" selected>✨ Auto Pro (Variasi Halus)</option>
+              <option value="crossfade">🎞 Crossfade Halus</option>
+              <option value="dissolve">🌫 Dissolve</option>
+              <option value="slideleft">➡️ Geser Samping</option>
+              <option value="wipeleft">🌗 Sapuan</option>
+              <option value="zoomin">🔍 Zoom Halus</option>
+              <option value="fadeblack">🌑 Fade Hitam</option>
+              <option value="cut">✂️ Cut Langsung</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="row-2">
+          <div>
+            <label class="lbl">Potong Waktu / Trim (Opsional)</label>
+            <input type="text" id="edTrim" placeholder="Contoh: 0:02-0:15">
+          </div>
+          <div>
+            <label class="lbl">Watermark Teks (Opsional)</label>
+            <input type="text" id="edWatermark" placeholder="Contoh: @yusim.studio">
+          </div>
+        </div>
+
+        <label class="lbl">Musik Latar BGM — Auto Ducking (Opsional)</label>
+        <input type="file" id="edBgmInput" accept="audio/*">
+
+        <div style="margin-top:18px;display:flex;gap:10px">
+          <button id="edRunBtn" onclick="runEditVideoPro()" style="flex:1">✨ Proses Edit Pro Sekarang</button>
+          <button class="ghost" onclick="clearEditVideos()">🗑 Reset</button>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>🎞 Hasil Edit Video Pro</h2>
+        <p class="sub">Video hasil mastering dapat langsung diputar dan diunduh.</p>
+        <div class="stage" id="edStage">
+          <div style="color:var(--dim);font-size:14px">Unggah video dan klik proses untuk melihat hasil Pro.</div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- TAB: GALLERY -->
+  <section class="panel" id="tab-gallery">
+    <div class="card">
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:14px">
+        <div>
+          <h2 style="margin:0">🖼 Galeri Karya Tersimpan</h2>
+          <p class="sub" style="margin:4px 0 0">Semua gambar, video, dan hasil penggabungan Pro terbaru di server.</p>
+        </div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap">
+          <button class="chip active" id="galAll" onclick="setGalFilter('all')">Semua</button>
+          <button class="chip" id="galVid" onclick="setGalFilter('video')">Video</button>
+          <button class="chip" id="galImg" onclick="setGalFilter('image')">Gambar</button>
+          <button class="ghost mini" onclick="loadOverview()">🔄 Refresh</button>
+        </div>
+      </div>
+      <div class="media-grid" id="galGrid"></div>
+    </div>
+  </section>
+</div>
+
+<!-- API KEY MODAL -->
+<div class="modal-back" id="keyModal">
+  <div class="modal">
+    <h3>🔑 Hubungkan Akses Studio</h3>
+    <p class="sub">Masukkan API Key server Anda agar bisa generate gambar, video, storyboard, dan Edit Pro langsung dari browser.</p>
+    <input type="password" id="apiKeyInput" placeholder="Tempel API Key (x-api-key)..." autocomplete="off">
+    <div style="display:flex;gap:10px;margin-top:16px;justify-content:flex-end">
+      <button class="ghost" onclick="closeKeyModal()">Tutup</button>
+      <button onclick="saveApiKey()">Simpan &amp; Hubungkan</button>
+    </div>
+  </div>
+</div>
+
+<!-- LIGHTBOX MODAL -->
+<div class="modal-back" id="previewModal" onclick="if(event.target===this)closePreview()">
+  <div class="modal" style="max-width:760px">
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px">
+      <strong id="prevTitle">Pratinjau Karya</strong>
+      <button class="ghost mini" onclick="closePreview()">✕ Tutup</button>
+    </div>
+    <div id="prevBody" style="text-align:center"></div>
+  </div>
+</div>
+
+<div class="toast" id="toast"></div>
+
+<script>
+const LS_KEY = 'muse_studio_api_key';
+let API_KEY = localStorage.getItem(LS_KEY) || '';
+let videoRefs = [];
+let imageRefs = [];
+let editFiles = [];
+let activeVideoTask = null;
+let videoPollTimer = null;
+let sbCreateMode = 'ai';
+let currentSbId = '';
+let cachedMedia = [];
+let galFilter = 'all';
+
+function esc(s){
+  return String(s ?? '').replace(/[&<>"']/g, m => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[m]));
+}
+function toast(msg){
+  const el = document.getElementById('toast');
+  el.textContent = msg;
+  el.classList.add('show');
+  setTimeout(()=>el.classList.remove('show'), 3200);
+}
+function normalizeMediaPath(u){
+  if(!u) return '';
+  try{
+    const url = new URL(u, window.location.origin);
+    if(url.pathname.startsWith('/v1/media/')) return url.pathname + url.search;
+  }catch(_){}
+  return u;
+}
+function authHeaders(extra={}){
+  const h = {...extra};
+  if(API_KEY) h['x-api-key'] = API_KEY;
+  return h;
+}
+async function apiFetch(url, opts={}){
+  const res = await fetch(url, {...opts, headers: authHeaders(opts.headers || {})});
+  if(res.status === 401){
+    openKeyModal();
+    throw new Error('API Key belum diisi atau tidak valid.');
+  }
+  const ct = (res.headers.get('content-type') || '').toLowerCase();
+  const data = ct.includes('application/json') ? await res.json() : await res.text();
+  if(!res.ok){
+    const msg = (data && data.detail) ? data.detail : (typeof data === 'string' ? data : JSON.stringify(data));
+    throw new Error(msg || ('HTTP ' + res.status));
+  }
+  return data;
+}
+
+function updateKeyUI(ok){
+  const btn = document.getElementById('keyBtn');
+  if(ok){
+    btn.textContent = '🔑 API Terhubung ✅';
+  }else if(API_KEY){
+    btn.textContent = '🔑 Cek API Key';
+  }else{
+    btn.textContent = '🔑 Hubungkan API Key';
+  }
+}
+function openKeyModal(){
+  document.getElementById('apiKeyInput').value = API_KEY;
+  document.getElementById('keyModal').classList.add('open');
+}
+function closeKeyModal(){
+  document.getElementById('keyModal').classList.remove('open');
+}
+async function saveApiKey(){
+  API_KEY = document.getElementById('apiKeyInput').value.trim();
+  localStorage.setItem(LS_KEY, API_KEY);
+  closeKeyModal();
+  await loadOverview();
+  if(document.getElementById('tab-storyboard').classList.contains('active')) loadStoryboards();
+}
+
+function switchTab(name){
+  document.querySelectorAll('.tab-btn').forEach(b => b.classList.toggle('active', b.dataset.tab === name));
+  document.querySelectorAll('.panel').forEach(p => p.classList.toggle('active', p.id === 'tab-' + name));
+  if(name === 'storyboard') loadStoryboards();
+  if(name === 'gallery') loadOverview();
+}
+
+function wireChipGroup(containerId){
+  const box = document.getElementById(containerId);
+  if(!box) return;
+  box.addEventListener('click', e => {
+    const btn = e.target.closest('.chip');
+    if(!btn) return;
+    box.querySelectorAll('.chip').forEach(c => c.classList.remove('active'));
+    btn.classList.add('active');
+  });
+}
+function chipVal(containerId){
+  const act = document.querySelector('#' + containerId + ' .chip.active');
+  return act ? (act.dataset.v ?? '') : '';
+}
+['vStyleChips','vDurChips','vModeChips','vArChips','iArChips'].forEach(wireChipGroup);
+
+function readFileAsDataUrl(file){
+  return new Promise((resolve, reject) => {
+    const r = new FileReader();
+    r.onload = () => resolve(r.result);
+    r.onerror = () => reject(new Error('Gagal membaca file'));
+    r.readAsDataURL(file);
+  });
+}
+async function handleRefFiles(fileList, target){
+  const arr = target === 'video' ? videoRefs : imageRefs;
+  for(const f of Array.from(fileList)){
+    if(arr.length >= 5){ toast('Maksimal 5 file referensi.'); break; }
+    const dataUrl = await readFileAsDataUrl(f);
+    arr.push({name: f.name, url: dataUrl, isVideo: (f.type||'').startsWith('video/')});
+  }
+  renderRefs(target);
+}
+function renderRefs(target){
+  const arr = target === 'video' ? videoRefs : imageRefs;
+  const box = document.getElementById(target === 'video' ? 'vRefThumbs' : 'iRefThumbs');
+  box.innerHTML = arr.map((it, idx) => `
+    <div class="thumb-item" title="${esc(it.name)}">
+      ${it.isVideo ? '<div style="color:#fff;font-size:20px;display:grid;place-items:center;height:100%">🎞</div>' : `<img src="${it.url}">`}
+      <button type="button" onclick="removeRef('${target}', ${idx})">✕</button>
+    </div>
+  `).join('');
+}
+function removeRef(target, idx){
+  const arr = target === 'video' ? videoRefs : imageRefs;
+  arr.splice(idx, 1);
+  renderRefs(target);
+}
+
+async function loadOverview(){
+  try{
+    const d = await apiFetch('/studio/api/overview');
+    document.getElementById('svcDot').className = 'dot ' + (d.accounts_ok > 0 ? 'ok' : 'warn');
+    document.getElementById('svcTxt').textContent = d.accounts_ok > 0 ? `Online (${d.accounts_ok} akun)` : 'Belum ada akun aktif';
+    document.getElementById('stAcc').textContent = d.accounts_ok;
+    document.getElementById('stQueue').textContent = d.running_tasks;
+    document.getElementById('stMedia').textContent = d.media_count;
+    cachedMedia = d.media || [];
+    renderGallery();
+    updateKeyUI(true);
+  }catch(e){
+    document.getElementById('svcDot').className = 'dot err';
+    document.getElementById('svcTxt').textContent = API_KEY ? 'Perlu API Key Valid' : 'Masukkan API Key';
+    updateKeyUI(false);
+  }
+}
+
+/* ---------- VIDEO STUDIO ---------- */
+const STYLE_HINTS = {
+  '2d': 'Gaya visual WAJIB: 2D cartoon animation, flat colors, clean bold outlines, stylized 2D animation look, bukan 3D atau foto realistis.',
+  'anime': 'Gaya visual WAJIB: Anime cel-shaded animation style, crisp anime lineart, vibrant Japanese anime aesthetic.',
+  '3d': 'Gaya visual WAJIB: 3D CGI animated movie style, soft global illumination, stylized 3D character rendering.',
+  'real': 'Gaya visual WAJIB: Live-action cinematic realistic footage, natural lighting, filmic depth of field, 4k photorealistic.',
+  'clay': 'Gaya visual WAJIB: Claymation stop-motion clay animation style, handcrafted clay textures.',
+  'pixel': 'Gaya visual WAJIB: Retro pixel art 16-bit animation style, crisp pixel sprites.',
+  'comic': 'Gaya visual WAJIB: Graphic comic book illustration motion style, bold ink lines, halftone shading.'
+};
+
+async function startVideoGen(){
+  const rawPrompt = document.getElementById('vPrompt').value.trim();
+  if(!rawPrompt && !videoRefs.length){ toast('Tuliskan deskripsi video terlebih dahulu.'); return; }
+  const styleKey = chipVal('vStyleChips');
+  const dur = parseInt(chipVal('vDurChips') || '10', 10);
+  const ar = chipVal('vArChips') || '9:16';
+  const mode = chipVal('vModeChips');
+  const vg = document.getElementById('vVoiceGender').value;
+  const va = document.getElementById('vVoiceAge').value;
+  const vac = document.getElementById('vVoiceAccent').value;
+  const charRef = document.getElementById('vCharRef').checked;
+
+  const parts = [rawPrompt];
+  const voiceBits = [vg, va, vac].filter(Boolean);
+  if(voiceBits.length){
+    parts.push('Karakteristik suara/vokal pengisi dialog maupun narasi WAJIB konsisten: ' + voiceBits.join(', ') + '.');
+  }
+  const extra = STYLE_HINTS[styleKey] || '';
+  if(extra) parts.push(extra);
+
+  const images = videoRefs.filter(r => !r.isVideo).map(r => r.url);
+  const videos = videoRefs.filter(r => r.isVideo).map(r => r.url);
+  const payload = {
+    prompt: parts.filter(Boolean).join('. '),
+    model: 'muse-video-2.0',
+    duration: dur,
+    aspect_ratio: ar,
+    ...(mode ? {video_mode: mode} : {}),
+    ...(extra ? {extra} : {}),
+    ...(images.length ? {images} : {}),
+    ...(videos.length ? {videos} : {}),
+    ...(charRef && images.length ? {reference_mode: 'character'} : {}),
+  };
+
+  const btn = document.getElementById('vGenBtn');
+  const cancelBtn = document.getElementById('vCancelBtn');
+  btn.disabled = true;
+  const stage = document.getElementById('vStage');
+  stage.innerHTML = `
+    <div style="font-size:15px;font-weight:700">⏳ Mengirim tugas render video...</div>
+    <div class="progress-wrap"><div class="pbar"><i id="vPbar" style="width:12%"></i></div></div>
+    <div class="status-msg" id="vStatusTxt">Menunggu antrean akun AI...</div>
+  `;
+  try{
+    const res = await apiFetch('/v1/videos', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(payload)});
+    activeVideoTask = res.id || res.task_id;
+    cancelBtn.style.display = 'inline-flex';
+    pollVideoTask();
+  }catch(e){
+    btn.disabled = false;
+    stage.innerHTML = `<div style="color:#fca5a5">❌ ${esc(e.message)}</div>`;
+  }
+}
+
+async function pollVideoTask(){
+  if(!activeVideoTask) return;
+  clearTimeout(videoPollTimer);
+  try{
+    const t = await apiFetch('/v1/videos/' + encodeURIComponent(activeVideoTask));
+    const pbar = document.getElementById('vPbar');
+    const stxt = document.getElementById('vStatusTxt');
+    const p = Math.max(12, Math.min(99, Number(t.progress || 15)));
+    if(pbar) pbar.style.width = p + '%';
+    if(stxt) stxt.textContent = `Status: ${t.status} (${p}%)` + (t.account ? ` • Akun ${t.account}` : '');
+    if(t.status === 'completed'){
+      const vurl = normalizeMediaPath(t.url || (t.video && t.video.url) || '');
+      document.getElementById('vGenBtn').disabled = false;
+      document.getElementById('vCancelBtn').style.display = 'none';
+      activeVideoTask = null;
+      document.getElementById('vStage').innerHTML = `
+        <video controls autoplay loop playsinline src="${esc(vurl)}"></video>
+        <div style="display:flex;gap:10px;margin-top:14px;flex-wrap:wrap;justify-content:center">
+          <a class="btn mini" href="${esc(vurl)}" download>⬇️ Download MP4</a>
+          <button class="ghost mini" onclick="loadOverview()">🔄 Segarkan Galeri</button>
+        </div>
+      `;
+      loadOverview();
+      return;
+    }
+    if(t.status === 'failed' || t.status === 'cancelled'){
+      document.getElementById('vGenBtn').disabled = false;
+      document.getElementById('vCancelBtn').style.display = 'none';
+      activeVideoTask = null;
+      document.getElementById('vStage').innerHTML = `<div style="color:#fca5a5">❌ Render ${esc(t.status)}: ${esc(t.error || 'Gagal')}</div>`;
+      return;
+    }
+    videoPollTimer = setTimeout(pollVideoTask, 3000);
+  }catch(e){
+    videoPollTimer = setTimeout(pollVideoTask, 4000);
+  }
+}
+
+async function cancelActiveVideo(){
+  if(!activeVideoTask) return;
+  try{
+    await apiFetch('/v1/videos/' + encodeURIComponent(activeVideoTask) + '/cancel', {method:'POST'});
+    toast('Permintaan stop dikirim.');
+  }catch(e){ toast(e.message); }
+}
+
+/* ---------- IMAGE STUDIO ---------- */
+function appendImgStyle(s){
+  const el = document.getElementById('iPrompt');
+  el.value = el.value.trim() ? (el.value.trim() + ', ' + s) : s;
+}
+async function startImageGen(){
+  const prompt = document.getElementById('iPrompt').value.trim();
+  if(!prompt){ toast('Tuliskan deskripsi gambar terlebih dahulu.'); return; }
+  const ar = chipVal('iArChips') || '1:1';
+  const btn = document.getElementById('iGenBtn');
+  const stage = document.getElementById('iStage');
+  btn.disabled = true;
+  stage.innerHTML = `<div style="font-weight:700">🎨 Sedang membuat gambar AI...</div><div class="status-msg">Proses biasanya memakan waktu 10-30 detik.</div>`;
+  try{
+    const payload = {
+      prompt,
+      aspect_ratio: ar,
+      response_format: 'url',
+      ...(imageRefs.length ? {images: imageRefs.map(r => r.url)} : {})
+    };
+    const res = await apiFetch('/v1/images/generations', {
+      method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(payload)
+    });
+    const rawUrl = (res.data && res.data[0] && res.data[0].url) || '';
+    const murl = normalizeMediaPath(rawUrl);
+    if(!murl) throw new Error('URL hasil gambar kosong');
+    stage.innerHTML = `
+      <img src="${esc(murl)}" alt="Hasil Gambar AI">
+      <div style="display:flex;gap:10px;margin-top:14px;flex-wrap:wrap;justify-content:center">
+        <a class="btn mini" href="${esc(murl)}" download>⬇️ Download Gambar</a>
+        <button class="ghost mini" onclick="useImageInVideo('${esc(murl)}')">🎬 Jadikan Ref Video</button>
+      </div>
+    `;
+    loadOverview();
+  }catch(e){
+    stage.innerHTML = `<div style="color:#fca5a5">❌ ${esc(e.message)}</div>`;
+  }finally{
+    btn.disabled = false;
+  }
+}
+function useImageInVideo(url){
+  if(videoRefs.length >= 5){ toast('Referensi video penuh (5/5).'); return; }
+  videoRefs.push({name:'hasil_gambar.png', url: window.location.origin + url, isVideo:false});
+  renderRefs('video');
+  switchTab('video');
+  toast('Gambar ditambahkan ke referensi Video!');
+}
+
+/* ---------- STORYBOARD STUDIO ---------- */
+function setSbCreateMode(m){
+  sbCreateMode = m;
+  document.querySelectorAll('#sbModeChips .chip').forEach(c => c.classList.toggle('active', c.dataset.v === m));
+  document.getElementById('sbTitleWrap').style.display = m === 'manual' ? 'block' : 'none';
+  document.getElementById('sbIdeaLbl').textContent = m === 'manual' ? 'Daftar / Blok Episode' : 'Ide Cerita / Premis Serial';
+}
+async function createStoryboard(){
+  const idea = document.getElementById('sbIdea').value.trim();
+  if(!idea){ toast('Isi ide cerita atau daftar episode terlebih dahulu.'); return; }
+  const btn = document.getElementById('sbCreateBtn');
+  btn.disabled = true;
+  btn.textContent = sbCreateMode === 'ai' ? '⏳ AI sedang menyusun naskah...' : '⏳ Menyimpan...';
+  try{
+    const sb = await apiFetch('/studio/api/storyboards', {
+      method:'POST',
+      headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({
+        mode: sbCreateMode,
+        title: document.getElementById('sbTitle').value.trim(),
+        prompt: idea,
+        num_episodes: parseInt(document.getElementById('sbNum').value, 10),
+        duration: parseInt(document.getElementById('sbDur').value, 10),
+        aspect_ratio: document.getElementById('sbAr').value,
+        visual_style: document.getElementById('sbVStyle').value,
+        video_style: document.getElementById('sbType').value,
+      })
+    });
+    toast('Storyboard "' + sb.title + '" dibuat!');
+    currentSbId = sb.id;
+    await loadStoryboards();
+  }catch(e){ toast('❌ ' + e.message); }
+  finally{
+    btn.disabled = false;
+    btn.textContent = '✨ Buat Storyboard';
+  }
+}
+async function loadStoryboards(){
+  try{
+    const data = await apiFetch('/studio/api/storyboards');
+    const list = data.storyboards || [];
+    const box = document.getElementById('sbListBox');
+    if(!list.length){
+      box.innerHTML = `<div style="color:var(--dim);font-size:13.5px">Belum ada storyboard. Buat di panel kiri!</div>`;
+      document.getElementById('sbDetailBox').innerHTML = '';
+      return;
+    }
+    box.innerHTML = list.map(s => {
+      const eps = s.episodes || [];
+      const done = eps.filter(e => e.status === 'done').length;
+      return `
+        <div class="sb-card" onclick="openSbDetail('${esc(s.id)}')" style="cursor:pointer;${s.id===currentSbId?'border-color:var(--line-hi)':''}">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px">
+            <strong>${esc(s.title)}</strong>
+            <span class="pill" style="padding:3px 9px;font-size:11.5px">${done}/${eps.length} Ep</span>
+          </div>
+          <div style="font-size:12px;color:var(--muted);margin-top:6px">${esc(s.duration)}d · ${esc(s.aspect_ratio)} · ${esc(s.style || 'Auto').slice(0,48)}</div>
+        </div>
+      `;
+    }).join('');
+    if(currentSbId){
+      const found = list.find(x => x.id === currentSbId);
+      if(found) renderSbDetail(found);
+    }else if(list[0]){
+      currentSbId = list[0].id;
+      renderSbDetail(list[0]);
+    }
+  }catch(e){}
+}
+async function openSbDetail(sbId){
+  currentSbId = sbId;
+  const sb = await apiFetch('/studio/api/storyboards/' + encodeURIComponent(sbId));
+  renderSbDetail(sb);
+  loadStoryboardsSummaryHighlight();
+}
+function loadStoryboardsSummaryHighlight(){
+  // noop light refresh handled next load
+}
+function renderSbDetail(sb){
+  const box = document.getElementById('sbDetailBox');
+  const eps = sb.episodes || [];
+  const doneCnt = eps.filter(e => e.status === 'done').length;
+  box.innerHTML = `
+    <div style="border-top:1px solid var(--line);padding-top:14px">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap">
+        <div>
+          <strong style="font-size:16px">📖 ${esc(sb.title)}</strong>
+          <div style="font-size:12px;color:var(--muted)">ID: <span class="mono">${esc(sb.id)}</span> · ${doneCnt}/${eps.length} episode selesai</div>
+        </div>
+        <button class="danger mini" onclick="deleteSb('${esc(sb.id)}')">🗑 Hapus</button>
+      </div>
+      <div style="margin-top:10px">
+        ${eps.map(e => `
+          <div class="ep-row">
+            <div style="flex:1;min-width:0">
+              <div style="font-weight:700;font-size:13.5px">${e.status==='done'?'✅':(e.status==='processing'?'⏳':'🎬')} Ep ${e.num}: ${esc(e.title)}</div>
+              <div style="font-size:12px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(e.prompt)}</div>
+            </div>
+            <div style="display:flex;gap:6px;flex-shrink:0">
+              ${e.media_filename ? `<button class="ghost mini" onclick="openMediaPreview('/v1/media/${esc(e.media_filename)}','video','Ep ${e.num}')">▶ Putar</button>` : ''}
+              <button class="mini" onclick="renderSbEp('${esc(sb.id)}', ${e.num})">${e.status==='done'?'🔄 Ulang':'🎬 Render'}</button>
+            </div>
+          </div>
+        `).join('')}
+      </div>
+      ${doneCnt >= 2 ? `
+        <div style="margin-top:14px;padding:14px;border-radius:14px;background:rgba(99,102,241,0.09);border:1px solid var(--line-hi)">
+          <div style="font-weight:700;font-size:13.5px;margin-bottom:8px">🎞 Gabung Episode Jadi Film Pro (${doneCnt} Ep)</div>
+          <div class="row-3">
+            <select id="sbMergeTrans">
+              <option value="auto" selected>Transisi: Auto Pro</option>
+              <option value="crossfade">Crossfade Halus</option>
+              <option value="dissolve">Dissolve</option>
+              <option value="slideleft">Geser Samping</option>
+              <option value="zoomin">Zoom Halus</option>
+              <option value="fadeblack">Fade Hitam</option>
+              <option value="cut">Cut Langsung</option>
+            </select>
+            <select id="sbMergeTone">
+              <option value="auto" selected>Tone: Auto Pro</option>
+              <option value="vivid">Vivid</option>
+              <option value="warm">Hangat</option>
+              <option value="dramatic">Dramatis</option>
+              <option value="vintage">Vintage</option>
+              <option value="off">Asli</option>
+            </select>
+            <input type="text" id="sbMergeWm" placeholder="Watermark (opsional)" value="${esc(sb.watermark || '')}">
+          </div>
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;margin-top:10px;flex-wrap:wrap">
+            <label class="switch-row" style="margin:0"><input type="checkbox" id="sbMergeSub" ${sb.burn_sub !== false ? 'checked' : ''}><span>Subtitle Auto dari Dialog</span></label>
+            <button id="sbMergeBtn" onclick="mergeSbPro('${esc(sb.id)}')">🎞 Gabung Pro Sekarang</button>
+          </div>
+          <div id="sbMergeOut" style="margin-top:10px"></div>
+        </div>
+      ` : ''}
+    </div>
+  `;
+}
+async function renderSbEp(sbId, epNum){
+  try{
+    toast(`Memulai render Episode ${epNum}...`);
+    const res = await apiFetch(`/studio/api/storyboards/${encodeURIComponent(sbId)}/render/${epNum}`, {method:'POST'});
+    const tid = res.task_id;
+    const poll = async () => {
+      try{
+        const t = await apiFetch('/v1/videos/' + encodeURIComponent(tid));
+        if(t.status === 'completed' || t.status === 'failed' || t.status === 'cancelled'){
+          toast(t.status === 'completed' ? `Episode ${epNum} selesai!` : `Episode ${epNum} ${t.status}`);
+          openSbDetail(sbId);
+          loadOverview();
+          return;
+        }
+        setTimeout(poll, 3500);
+      }catch(_){ setTimeout(poll, 4500); }
+    };
+    setTimeout(poll, 3000);
+    openSbDetail(sbId);
+  }catch(e){ toast('❌ ' + e.message); }
+}
+async function mergeSbPro(sbId){
+  const btn = document.getElementById('sbMergeBtn');
+  const out = document.getElementById('sbMergeOut');
+  btn.disabled = true;
+  out.innerHTML = `<div style="font-size:13px;color:var(--muted)">⏳ Memproses Auto Blur BG, Color Grading, Transisi XFade &amp; Audio -16 LUFS...</div>`;
+  try{
+    const res = await apiFetch(`/studio/api/storyboards/${encodeURIComponent(sbId)}/merge`, {
+      method:'POST',
+      headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({
+        transition_style: document.getElementById('sbMergeTrans').value,
+        color_grade: document.getElementById('sbMergeTone').value,
+        burn_sub: document.getElementById('sbMergeSub').checked,
+        watermark: document.getElementById('sbMergeWm').value.trim(),
+      })
+    });
+    const murl = normalizeMediaPath(res.url);
+    out.innerHTML = `
+      <video controls autoplay style="width:100%;max-height:360px;border-radius:12px" src="${esc(murl)}"></video>
+      <div style="margin-top:8px"><a class="btn mini" href="${esc(murl)}" download>⬇️ Download Film Gabungan (${res.count} Ep)</a></div>
+    `;
+    loadOverview();
+  }catch(e){
+    out.innerHTML = `<div style="color:#fca5a5">❌ ${esc(e.message)}</div>`;
+  }finally{ btn.disabled = false; }
+}
+async function deleteSb(sbId){
+  if(!confirm('Hapus storyboard ini?')) return;
+  await apiFetch('/studio/api/storyboards/' + encodeURIComponent(sbId), {method:'DELETE'});
+  currentSbId = '';
+  loadStoryboards();
+}
+
+/* ---------- EDIT VIDEO PRO ---------- */
+function addEditVideos(files){
+  for(const f of Array.from(files)) editFiles.push(f);
+  renderEditClipList();
+}
+function clearEditVideos(){
+  editFiles = [];
+  document.getElementById('edVidInput').value = '';
+  document.getElementById('edBgmInput').value = '';
+  renderEditClipList();
+}
+function removeEditClip(i){
+  editFiles.splice(i, 1);
+  renderEditClipList();
+}
+function renderEditClipList(){
+  const box = document.getElementById('edClipList');
+  if(!editFiles.length){ box.innerHTML = ''; return; }
+  box.innerHTML = editFiles.map((f, i) => `
+    <div class="queue-item">
+      <span>${i+1}. <b>${esc(f.name)}</b> <span style="color:var(--muted)">(${(f.size/1048576).toFixed(1)} MB)</span></span>
+      <button type="button" class="danger mini" style="padding:4px 9px" onclick="removeEditClip(${i})">✕</button>
+    </div>
+  `).join('');
+}
+async function runEditVideoPro(){
+  if(!editFiles.length){ toast('Pilih minimal 1 file video.'); return; }
+  const btn = document.getElementById('edRunBtn');
+  const stage = document.getElementById('edStage');
+  btn.disabled = true;
+  stage.innerHTML = `<div style="font-weight:700">⏳ Mengunggah &amp; memproses Edit Video Pro...</div><div class="status-msg">Menerapkan Smart Blur BG, Color Grading, dan Audio Mastering -16 LUFS.</div>`;
+  try{
+    const fd = new FormData();
+    editFiles.forEach(f => fd.append('videos', f));
+    const bgmFile = document.getElementById('edBgmInput').files[0];
+    if(bgmFile) fd.append('bgm', bgmFile);
+    fd.append('aspect_ratio', document.getElementById('edAr').value);
+    fd.append('speed', document.getElementById('edSpeed').value);
+    fd.append('color_grade', document.getElementById('edTone').value);
+    fd.append('transition_style', document.getElementById('edTrans').value);
+    fd.append('trim_range', document.getElementById('edTrim').value.trim());
+    fd.append('watermark', document.getElementById('edWatermark').value.trim());
+
+    const res = await apiFetch('/studio/api/edit-pro', {method:'POST', body: fd});
+    const murl = normalizeMediaPath(res.url);
+    stage.innerHTML = `
+      <video controls autoplay loop playsinline src="${esc(murl)}"></video>
+      <div style="display:flex;gap:10px;margin-top:14px;flex-wrap:wrap;justify-content:center">
+        <a class="btn mini" href="${esc(murl)}" download>⬇️ Download Video Pro</a>
+        <button class="ghost mini" onclick="loadOverview()">🔄 Simpan ke Galeri</button>
+      </div>
+    `;
+    loadOverview();
+    toast('Edit Video Pro selesai!');
+  }catch(e){
+    stage.innerHTML = `<div style="color:#fca5a5">❌ ${esc(e.message)}</div>`;
+  }finally{ btn.disabled = false; }
+}
+
+/* ---------- GALLERY ---------- */
+function setGalFilter(f){
+  galFilter = f;
+  document.getElementById('galAll').classList.toggle('active', f==='all');
+  document.getElementById('galVid').classList.toggle('active', f==='video');
+  document.getElementById('galImg').classList.toggle('active', f==='image');
+  renderGallery();
+}
+function renderGallery(){
+  const grid = document.getElementById('galGrid');
+  const items = cachedMedia.filter(m => galFilter === 'all' || m.kind === galFilter);
+  if(!items.length){
+    grid.innerHTML = `<div style="color:var(--dim);font-size:13.5px">Belum ada media yang sesuai filter.</div>`;
+    return;
+  }
+  grid.innerHTML = items.slice(0, 48).map(m => {
+    const murl = normalizeMediaPath(m.url);
+    const thumb = m.kind === 'video'
+      ? (m.thumbnail_url ? `<img src="${esc(m.thumbnail_url)}" loading="lazy">` : `<div style="font-size:32px">🎬</div>`)
+      : `<img src="${esc(murl)}" loading="lazy">`;
+    return `
+      <div class="m-card">
+        <div class="m-thumb" onclick="openMediaPreview('${esc(murl)}','${esc(m.kind)}','${esc(m.name)}')">
+          ${thumb}
+          <span class="m-badge">${m.kind === 'video' ? '🎬 Video' : '🖼 Gambar'}</span>
+        </div>
+        <div style="font-size:12.5px;font-weight:700;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(m.name)}</div>
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-top:8px">
+          <span style="font-size:11.5px;color:var(--muted)">${(m.bytes/1048576).toFixed(2)} MB</span>
+          <a class="btn ghost mini" href="${esc(murl)}" download>⬇️ Unduh</a>
+        </div>
+      </div>
+    `;
+  }).join('');
+}
+function openMediaPreview(url, kind, title){
+  document.getElementById('prevTitle').textContent = title || 'Pratinjau Karya';
+  document.getElementById('prevBody').innerHTML = kind === 'video'
+    ? `<video controls autoplay playsinline style="max-width:100%;max-height:70vh;border-radius:12px" src="${esc(url)}"></video>`
+    : `<img style="max-width:100%;max-height:70vh;border-radius:12px" src="${esc(url)}">`;
+  document.getElementById('previewModal').classList.add('open');
+}
+function closePreview(){
+  document.getElementById('prevBody').innerHTML = '';
+  document.getElementById('previewModal').classList.remove('open');
+}
+
+loadOverview();
+</script>
+</body>
+</html>
