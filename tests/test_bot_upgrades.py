@@ -115,5 +115,24 @@ with tempfile.TemporaryDirectory() as home:
     telegram_bot._apply_voice_choice(v_opts, "rst", "0")
     assert v_opts["voice_gender"] == "" and v_opts["voice_age"] == "" and v_opts["voice_accent"] == ""
     print("PASS: voice picker (gender, age, accent) & callback limits")
+
+    # 8. Laporan & saran hapus akun blokir region + perlu login ulang (ERR)
+    reg_acc = {"id": "r1", "label": "reg1@xzm", "region_restricted": True, "ok": True}
+    err_acc = {"id": "e1", "label": "err1@xzm", "ok": False, "note": "Perlu login ulang"}
+    txt_prob, mk_prob = telegram_bot._build_problem_accounts_alert([reg_acc], [err_acc])
+    assert "reg1@xzm" in txt_prob and "err1@xzm" in txt_prob
+    cbs_prob = [b["callback_data"] for r in mk_prob["inline_keyboard"] for b in r]
+    assert "del_acc_region" in cbs_prob and "del_acc_err" in cbs_prob and "del_acc_problem" in cbs_prob, cbs_prob
+    sent_alerts = []
+    orig_send2, orig_get_prob = telegram_bot.send_text, telegram_bot._get_problem_accounts
+    telegram_bot.send_text = lambda cid, t, **kw: sent_alerts.append((cid, t, kw)) or 1
+    telegram_bot._get_problem_accounts = lambda cid=None, include_all_for_admin=False: ([reg_acc], [err_acc])
+    try:
+        telegram_bot._notify_new_problem_accounts(12345, set(), set(), label="Video Test", failed=True)
+        assert len(sent_alerts) >= 1 and "err1@xzm" in sent_alerts[0][1]
+    finally:
+        telegram_bot.send_text = orig_send2
+        telegram_bot._get_problem_accounts = orig_get_prob
+    print("PASS: problem account reporting & delete suggestions (region + relogin ERR)")
     print("PASS: storyboard button-grid pickers & callback byte limit")
 print("ALL PASS")

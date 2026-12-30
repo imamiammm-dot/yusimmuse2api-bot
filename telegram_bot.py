@@ -957,6 +957,10 @@ def _is_region_restricted_account(acc: dict) -> bool:
     ))
 
 
+def _is_relogin_needed_account(acc: dict) -> bool:
+    return acc.get("ok") is False and not _is_region_restricted_account(acc)
+
+
 def _global_admin_headers() -> dict[str, str]:
     h = {"Content-Type": "application/json"}
     if CFG.api_key:
@@ -964,46 +968,115 @@ def _global_admin_headers() -> dict[str, str]:
     return h
 
 
-def _get_region_restricted_accounts(chat_id: int | None = None, include_all_for_admin: bool = False) -> list[dict]:
+def _get_problem_accounts(chat_id: int | None = None, include_all_for_admin: bool = False) -> tuple[list[dict], list[dict]]:
     try:
         hdrs = _global_admin_headers() if (include_all_for_admin and chat_id is not None and _is_admin_ctx(chat_id)) else _auth_headers(chat_id)
         ar = requests.get(f"{API_BASE}/admin/accounts", headers=hdrs, timeout=10)
         if ar.ok:
-            return [a for a in (ar.json().get("accounts") or []) if _is_region_restricted_account(a)]
+            accs = ar.json().get("accounts") or []
+            reg = [a for a in accs if _is_region_restricted_account(a)]
+            err = [a for a in accs if _is_relogin_needed_account(a)]
+            return reg, err
     except Exception:
         pass
-    return []
+    return [], []
 
 
-def _build_region_restricted_alert(restricted_accs: list[dict], include_extra_buttons: list[list[dict]] | None = None) -> tuple[str, dict]:
-    acc_lines = "\n".join(
-        f"• <b>{html.escape(str(a.get('label') or a.get('id')))}</b> (<code>{a.get('id')}</code>)"
-        for a in restricted_accs
-    )
-    extra = (
-        f"\n\n🚫 <b>Akun terkena pembatasan region:</b>\n{acc_lines}\n"
-        "💡 <i>Saran: hapus akun yang terkena pembatasan region atau ganti server VPN.</i>"
-        if restricted_accs
-        else "\n\n💡 <i>Saran: hapus akun yang terkena pembatasan region di menu Akun atau ganti server VPN.</i>"
-    )
-    rows = []
-    for a in restricted_accs[:4]:
+def _get_region_restricted_accounts(chat_id: int | None = None, include_all_for_admin: bool = False) -> list[dict]:
+    return _get_problem_accounts(chat_id, include_all_for_admin=include_all_for_admin)[0]
+
+
+def _build_problem_accounts_alert(
+    restricted_accs: list[dict],
+    err_accs: list[dict] | None = None,
+    include_extra_buttons: list[list[dict]] | None = None,
+) -> tuple[str, dict]:
+    err_list = list(err_accs or [])
+    blocks: list[str] = []
+    if restricted_accs:
+        acc_lines = "\n".join(
+            f"• <b>{html.escape(str(a.get('label') or a.get('id')))}</b> (<code>{a.get('id')}</code>)"
+            for a in restricted_accs[:10]
+        )
+        blocks.append(f"🚫 <b>Akun terkena pembatasan region ({len(restricted_accs)}):</b>\n{acc_lines}")
+    if err_list:
+        err_lines = "\n".join(
+            f"• <b>{html.escape(str(a.get('label') or a.get('id')))}</b> (<code>{a.get('id')}</code>)"
+            + (f" — <i>{html.escape(str(a.get('note') or '')[:60])}</i>" if a.get("note") else "")
+            for a in err_list[:10]
+        )
+        blocks.append(f"🔴 <b>Akun error / perlu login ulang ({len(err_list)}):</b>\n{err_lines}")
+    if blocks:
+        extra = "\n\n" + "\n\n".join(blocks) + "\n💡 <i>Saran hapus akun: hapus akun bermasalah di bawah (atau ganti server VPN untuk blokir region).</i>"
+    else:
+        extra = "\n\n💡 <i>Saran: hapus akun yang bermasalah di menu Akun atau ganti server VPN.</i>"
+
+    rows: list[list[dict]] = []
+    for a in restricted_accs[:3]:
         aid = a.get("id") or ""
         lbl = str(a.get("label") or aid)
         rows.append([
             {"text": f"🗑 Hapus {lbl[:14]}", "callback_data": f"del_acc:{aid}"},
             {"text": "🛡 Abaikan Flag", "callback_data": f"clr_reg:{aid}"},
         ])
-    if len(restricted_accs) > 1:
+    for a in err_list[:3]:
+        aid = a.get("id") or ""
+        lbl = str(a.get("label") or aid)
         rows.append([
-            {"text": "🗑 Hapus Semua Region", "callback_data": "del_acc_region"},
-            {"text": "🛡 Abaikan Semua", "callback_data": "clr_acc_region"},
+            {"text": f"🗑 Hapus ERR {lbl[:12]}", "callback_data": f"del_acc:{aid}"},
         ])
+    bulk_row: list[dict] = []
+    if len(restricted_accs) > 1 or (restricted_accs and err_list):
+        bulk_row.append({"text": f"🗑 Hapus Region ({len(restricted_accs)})", "callback_data": "del_acc_region"})
+    if len(err_list) > 1 or (restricted_accs and err_list):
+        bulk_row.append({"text": f"🗑 Hapus ERR ({len(err_list)})", "callback_data": "del_acc_err"})
+    if bulk_row:
+        rows.append(bulk_row)
+    if restricted_accs and err_list:
+        rows.append([{"text": f"🗑 Hapus Semua Bermasalah ({len(restricted_accs) + len(err_list)})", "callback_data": "del_acc_problem"}])
+    if len(restricted_accs) > 1:
+        rows.append([{"text": "🛡 Abaikan Semua Flag Region", "callback_data": "clr_acc_region"}])
     if include_extra_buttons:
         rows.extend(include_extra_buttons)
     else:
         rows.append([{"text": "👥 Daftar Akun", "callback_data": "act:accounts"}, {"text": "🏠 Menu Utama", "callback_data": "act:menu"}])
     return extra, {"inline_keyboard": rows}
+
+
+def _build_region_restricted_alert(restricted_accs: list[dict], include_extra_buttons: list[list[dict]] | None = None) -> tuple[str, dict]:
+    return _build_problem_accounts_alert(restricted_accs, [], include_extra_buttons=include_extra_buttons)
+
+
+def _notify_new_problem_accounts(
+    chat_id: int,
+    before_reg_ids: set[str],
+    before_err_ids: set[str],
+    label: str = "Video",
+    failed: bool = False,
+):
+    is_adm = _is_admin_ctx(chat_id)
+    cur_reg, cur_err = _get_problem_accounts(chat_id, include_all_for_admin=is_adm)
+    new_reg = [a for a in cur_reg if a.get("id") not in before_reg_ids]
+    new_err = [a for a in cur_err if a.get("id") not in before_err_ids]
+    if not (new_reg or new_err):
+        return
+    extra, markup = _build_problem_accounts_alert(new_reg, new_err)
+    head = (
+        f"⚠️ <b>Laporan Akun Bermasalah ({html.escape(label)} gagal):</b>"
+        if failed
+        else f"⚠️ <b>Info Failover ({html.escape(label)} berhasil memakai akun lain):</b>"
+    )
+    msg = f"{head}{extra}"
+    try:
+        send_text(chat_id, msg, reply_markup=markup, parse_mode="HTML")
+    except Exception:
+        pass
+    adm_id = bot_access.get_admin_id()
+    if adm_id and adm_id != _sid(chat_id):
+        try:
+            send_text(adm_id, msg, reply_markup=markup, parse_mode="HTML")
+        except Exception:
+            pass
 
 
 def _format_cooldown_tag(acc: dict, now: float | None = None) -> str:
@@ -1039,8 +1112,8 @@ def _run_account_health_check(force_notify: bool = False, notify_chat_id: int | 
 
     now = time.time()
     total = len(accs)
-    err_accs = [a for a in accs if a.get("ok") is False]
     reg_accs = [a for a in accs if _is_region_restricted_account(a)]
+    err_accs = [a for a in accs if _is_relogin_needed_account(a)]
     cooling_accs = [a for a in accs if (a.get("video_cooldown_until") or 0) > now and a not in reg_accs]
     ready_video = [
         a for a in accs
@@ -1056,15 +1129,19 @@ def _run_account_health_check(force_notify: bool = False, notify_chat_id: int | 
         f"• Perlu Login Ulang (ERR): <b>{len(err_accs)}</b>\n"
         f"• Blokir Region: <b>{len(reg_accs)}</b>"
     )
+    if reg_accs or err_accs:
+        extra_prob, prob_markup = _build_problem_accounts_alert(
+            reg_accs,
+            err_accs,
+            include_extra_buttons=[[{"text": "👥 Kelola Akun", "callback_data": "act:accounts"}]],
+        )
+        summary += extra_prob
+        rows = prob_markup["inline_keyboard"]
+    else:
+        rows = [[{"text": "👥 Kelola Akun", "callback_data": "act:accounts"}]]
     needs_attention = bool(err_accs or reg_accs or (total > 0 and len(ready_video) <= 1))
     target_cid = notify_chat_id or (bot_access.get_admin_id() if (force_notify or needs_attention) else 0)
     if target_cid:
-        rows = [[{"text": "👥 Kelola Akun", "callback_data": "act:accounts"}]]
-        if reg_accs:
-            rows.append([
-                {"text": f"🗑 Hapus {len(reg_accs)} Region", "callback_data": "del_acc_region"},
-                {"text": "🛡 Abaikan Flag", "callback_data": "clr_acc_region"},
-            ])
         try:
             send_text(target_cid, summary, reply_markup={"inline_keyboard": rows}, parse_mode="HTML")
         except Exception:
@@ -1123,47 +1200,70 @@ def handle_accounts(chat_id: int, msg_id: int | None = None, edit_msg_id: int | 
         lines = [f"👥 <b>Daftar Akun muse2api ({len(accs)} akun)</b>\n"]
         del_btns = []
         region_restricted_accs = []
+        err_relogin_accs = []
         now_ts = time.time()
         for idx, a in enumerate(accs):
             aid = a.get("id") or ""
             label = a.get("label") or aid
             st = "🟢 OK" if a.get("ok") else ("🔴 ERR" if a.get("ok") is False else "🟡 BARU")
             is_reg = _is_region_restricted_account(a)
+            is_err = _is_relogin_needed_account(a)
             if is_reg:
                 st = "🚫 Region Terbatas"
                 region_restricted_accs.append(a)
+            elif is_err:
+                err_relogin_accs.append(a)
             cd = _format_cooldown_tag(a, now_ts)
             px = " 🌐Proxy" if (a.get("proxy") or {}).get("server") else ""
             if idx < 35:
                 lines.append(
                     f"• <b>{html.escape(str(label))}</b> (<code>{aid}</code>) — {st}{cd}{px} | 24h video: <code>{a.get('video_24h_count', 0)}</code>"
                 )
-            if is_reg or len(del_btns) < 30:
+            if is_reg or is_err or len(del_btns) < 30:
                 del_btns.append({"text": f"🗑 Hapus {str(label)[:14]}", "callback_data": f"del_acc:{aid}"})
         if len(accs) > 35:
             lines.append(f"<i>... dan {len(accs) - 35} akun lainnya.</i>")
         other_restricted = []
+        other_err = []
         if _is_admin_ctx(chat_id):
-            own_ids = {a.get("id") for a in region_restricted_accs}
-            other_restricted = [
-                a for a in _get_region_restricted_accounts(chat_id, include_all_for_admin=True)
-                if a.get("id") not in own_ids
-            ]
-        total_reg = len(region_restricted_accs) + len(other_restricted)
-        if total_reg:
-            reg_preview = "\n".join(
-                f"  - <b>{html.escape(str(a.get('label') or a.get('id')))}</b> (<code>{a.get('id')}</code>)"
-                + (f" [User: <code>{a.get('owner_id')}</code>]" if a.get("owner_id") else "")
-                for a in (region_restricted_accs + other_restricted)[:10]
-            )
-            lines.append(
-                f"\n⚠️ <b>{total_reg} akun terkena pembatasan region video:</b>\n{reg_preview}\n"
-                "<i>Anda bisa menghapusnya atau pilih Abaikan Flag jika sudah ganti VPN.</i>"
-            )
-            rows.append([
-                {"text": f"🗑 Hapus {total_reg} Akun Region", "callback_data": "del_acc_region"},
-                {"text": "🛡 Abaikan Flag Region", "callback_data": "clr_acc_region"},
-            ])
+            own_reg_ids = {a.get("id") for a in region_restricted_accs}
+            own_err_ids = {a.get("id") for a in err_relogin_accs}
+            all_reg, all_err = _get_problem_accounts(chat_id, include_all_for_admin=True)
+            other_restricted = [a for a in all_reg if a.get("id") not in own_reg_ids]
+            other_err = [a for a in all_err if a.get("id") not in own_err_ids]
+        combined_reg = region_restricted_accs + other_restricted
+        combined_err = err_relogin_accs + other_err
+        total_reg = len(combined_reg)
+        total_err = len(combined_err)
+        if total_reg or total_err:
+            lines.append("\n💡 <b>Saran Hapus Akun Bermasalah:</b>")
+            if total_reg:
+                reg_preview = "\n".join(
+                    f"  - 🚫 <b>{html.escape(str(a.get('label') or a.get('id')))}</b> (<code>{a.get('id')}</code>)"
+                    + (f" [User: <code>{a.get('owner_id')}</code>]" if a.get("owner_id") else "")
+                    for a in combined_reg[:10]
+                )
+                lines.append(f"⚠️ <b>{total_reg} akun blokir region video:</b>\n{reg_preview}")
+            if total_err:
+                err_preview = "\n".join(
+                    f"  - 🔴 <b>{html.escape(str(a.get('label') or a.get('id')))}</b> (<code>{a.get('id')}</code>)"
+                    + (f" [User: <code>{a.get('owner_id')}</code>]" if a.get("owner_id") else "")
+                    for a in combined_err[:10]
+                )
+                lines.append(f"🔴 <b>{total_err} akun error / perlu login ulang:</b>\n{err_preview}")
+            saran_row: list[dict] = []
+            if total_reg:
+                saran_row.append({"text": f"🗑 Hapus {total_reg} Region", "callback_data": "del_acc_region"})
+            if total_err:
+                saran_row.append({"text": f"🗑 Hapus {total_err} Perlu Login", "callback_data": "del_acc_err"})
+            rows.append(saran_row)
+            if total_reg and total_err:
+                rows.append([
+                    {"text": f"🗑 Hapus Semua Bermasalah ({total_reg + total_err})", "callback_data": "del_acc_problem"},
+                    {"text": "🛡 Abaikan Flag Region", "callback_data": "clr_acc_region"},
+                ])
+            elif total_reg:
+                rows.append([{"text": "🛡 Abaikan Flag Region", "callback_data": "clr_acc_region"}])
         if _is_admin_ctx(chat_id):
             rows.append([
                 {"text": "🩺 Cek Kesehatan Semua", "callback_data": "act:accounts_check_all"},
@@ -2242,7 +2342,9 @@ def _run_video_task_and_wait(
     """Kirim POST /v1/videos dan polling hingga selesai; kembalikan (ok, detail)."""
     if job and job["cancel_event"].is_set():
         return False, {"cancelled": True, "error": "Proses dihentikan oleh pengguna."}
-    before_restricted = {a.get("id") for a in _get_region_restricted_accounts(chat_id)}
+    init_reg, init_err = _get_problem_accounts(chat_id, include_all_for_admin=_is_admin_ctx(chat_id))
+    before_restricted = {a.get("id") for a in init_reg}
+    before_err = {a.get("id") for a in init_err}
     r = requests.post(
         f"{API_BASE}/v1/videos",
         headers=_auth_headers(chat_id),
@@ -2283,23 +2385,15 @@ def _run_video_task_and_wait(
                 timeout=180,
             )
             vid.raise_for_status()
-            new_restricted = [
-                a for a in _get_region_restricted_accounts(chat_id)
-                if a.get("id") not in before_restricted
-            ]
-            if new_restricted:
-                extra, markup = _build_region_restricted_alert(new_restricted)
-                send_text(
-                    chat_id,
-                    f"⚠️ <b>Info Failover Otomatis:</b> Video berhasil dilanjutkan memakai akun lain, namun ditemukan pembatasan region:{extra}",
-                    reply_markup=markup,
-                    parse_mode="HTML",
-                )
+            _notify_new_problem_accounts(chat_id, before_restricted, before_err, label=label, failed=False)
             return True, {"task": st, "bytes": vid.content}
         if status == "cancelled":
+            _notify_new_problem_accounts(chat_id, before_restricted, before_err, label=label, failed=True)
             return False, {"cancelled": True, "task": st, "error": st.get("error") or "Proses dihentikan oleh pengguna."}
         if status in ("failed", "error"):
+            _notify_new_problem_accounts(chat_id, before_restricted, before_err, label=label, failed=True)
             return False, {"task": st, "error": st.get("error") or status}
+    _notify_new_problem_accounts(chat_id, before_restricted, before_err, label=label, failed=True)
     return False, {"error": f"Timeout menunggu video {task_id}."}
 
 
@@ -2309,12 +2403,13 @@ def _format_video_failure(chat_id: int, status_msg_id: int | None, raw_err: str,
     if re.search(
         r"国家/地区暂不支持|不支持视频生成|country.*not\s+(?:available|supported)|"
         r"region.*not\s+(?:available|supported)|(?:menolak|dibatasi|tidak|belum)[^\n]{0,120}(?:negara|wilayah)|"
-        r"(?:negara|wilayah)[^\n]{0,100}(?:tidak|belum)\s*(?:didukung|tersedia)",
+        r"(?:negara|wilayah)[^\n]{0,100}(?:tidak|belum)\s*(?:didukung|tersedia)|"
+        r"登出|重新导入|cookie|log\s*in|sign\s*in|autentikasi|perlu login",
         str(raw_err),
         re.I,
     ):
-        restricted_accs = _get_region_restricted_accounts(chat_id)
-        extra, markup = _build_region_restricted_alert(restricted_accs)
+        reg_accs, err_accs = _get_problem_accounts(chat_id, include_all_for_admin=_is_admin_ctx(chat_id))
+        extra, markup = _build_problem_accounts_alert(reg_accs, err_accs)
         edit_text(
             chat_id,
             status_msg_id,
@@ -5196,9 +5291,24 @@ def _dispatch_callback(chat_id: int, msg_id: int | None, data: str):
             )
         except Exception as exc:
             edit_text(chat_id, msg_id, f"❌ Gagal menghapus semua akun: {exc}", reply_markup=_back_menu_markup())
-    elif data == "del_acc_region":
+    elif data in ("del_acc_region", "del_acc_err", "del_acc_problem"):
         try:
-            targets = _get_region_restricted_accounts(chat_id, include_all_for_admin=True)
+            reg_accs, err_accs = _get_problem_accounts(chat_id, include_all_for_admin=True)
+            if data == "del_acc_region":
+                targets = reg_accs
+                desc = "terkena pembatasan region"
+            elif data == "del_acc_err":
+                targets = err_accs
+                desc = "error / perlu login ulang"
+            else:
+                seen: set[str] = set()
+                targets = []
+                for a in reg_accs + err_accs:
+                    aid = a.get("id")
+                    if aid and aid not in seen:
+                        seen.add(aid)
+                        targets.append(a)
+                desc = "bermasalah (blokir region / perlu login ulang)"
             del_hdrs = _global_admin_headers() if _is_admin_ctx(chat_id) else _auth_headers()
             deleted = 0
             for a in targets:
@@ -5208,7 +5318,7 @@ def _dispatch_callback(chat_id: int, msg_id: int | None, data: str):
             edit_text(
                 chat_id,
                 msg_id,
-                f"🗑 <b>{deleted} akun</b> yang terkena pembatasan region berhasil dihapus.",
+                f"🗑 <b>{deleted} akun</b> yang {desc} berhasil dihapus.",
                 reply_markup={
                     "inline_keyboard": [
                         [{"text": "👥 Daftar Akun", "callback_data": "act:accounts"}, {"text": "🏠 Menu Utama", "callback_data": "act:menu"}]
@@ -5217,7 +5327,7 @@ def _dispatch_callback(chat_id: int, msg_id: int | None, data: str):
                 parse_mode="HTML",
             )
         except Exception as exc:
-            edit_text(chat_id, msg_id, f"❌ Gagal menghapus akun region terbatas: {exc}", reply_markup=_back_menu_markup())
+            edit_text(chat_id, msg_id, f"❌ Gagal menghapus akun bermasalah: {exc}", reply_markup=_back_menu_markup())
     elif data == "clr_acc_region":
         try:
             targets = _get_region_restricted_accounts(chat_id, include_all_for_admin=True)
