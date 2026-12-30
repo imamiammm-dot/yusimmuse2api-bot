@@ -1749,6 +1749,9 @@ _resolve_video_visual_style = storyboard.resolve_visual_style
 def _video_opts_for(chat_id: int) -> dict:
     opts = _session_state(chat_id)["video_opts"]
     opts.setdefault("visual_style", "")
+    opts.setdefault("voice_gender", "")
+    opts.setdefault("voice_age", "")
+    opts.setdefault("voice_accent", "")
     return opts
 
 
@@ -1759,6 +1762,10 @@ def _video_panel_content(chat_id: int) -> tuple[str, dict]:
     mode = opts["video_mode"]
     vstyle = opts.get("visual_style", "")
     style_lbl = _VIDEO_STYLE_MAP.get(vstyle, ("Auto (Bebas)", "", ""))[0]
+    voice_desc = storyboard.format_voice_spec(
+        opts.get("voice_gender", ""), opts.get("voice_age", ""), opts.get("voice_accent", "")
+    )
+    voice_short = _voice_summary_short(opts)
     refs = _get_ref_photos(chat_id)
     d_row = [
         {"text": f"{'✅ ' if dur == d else ''}{d}d", "callback_data": f"vopt:dur:{d}"}
@@ -1792,6 +1799,7 @@ def _video_panel_content(chat_id: int) -> tuple[str, dict]:
         f"• Durasi: <b>{dur} detik</b>\n"
         f"• Rasio: <b>{ar}</b>\n"
         f"• Jenis Visual: <b>{style_lbl}</b>\n"
+        f"• Suara / Vokal: <b>{html.escape(voice_desc or 'Bebas (Auto)')}</b>\n"
         f"• Mode: <b>{mode or 'Normal'}</b> | Foto Ref: <b>{len(refs)}/{MAX_REF_PHOTOS}</b>\n\n"
         "Pilih durasi, rasio & jenis visual di bawah lalu kirim <b>prompt / 1–5 foto+caption</b>, atau klik <b>📖 Ambil dari Storyboard</b>:"
     )
@@ -1805,7 +1813,8 @@ def _video_panel_content(chat_id: int) -> tuple[str, dict]:
                 "text": f"⚡ Lanjut Ep {next_ep['num']} ({latest.get('title', 'Serial')[:12]})",
                 "callback_data": f"sb_render:{latest['id']}:{next_ep['num']}",
             })
-    markup = {"inline_keyboard": [d_row, r_row1, r_row2, s_row1, s_row2, m_row, ref_row, sb_row, [{"text": "❌ Batal", "callback_data": "act:cancel"}]]}
+    voice_row = [{"text": f"🎙 Suara: {voice_short}", "callback_data": "vopt:pick:voice"}]
+    markup = {"inline_keyboard": [d_row, r_row1, r_row2, s_row1, s_row2, m_row, voice_row, ref_row, sb_row, [{"text": "❌ Batal", "callback_data": "act:cancel"}]]}
     return text, markup
 
 
@@ -2269,7 +2278,11 @@ def handle_video(
     ar = opts["aspect_ratio"]
     mode = opts["video_mode"]
     vstyle = opts.get("visual_style", "")
-    style_lbl, styled_prompt, style_extra = _resolve_video_visual_style(vstyle, prompt)
+    voice_spec = storyboard.format_voice_spec(
+        opts.get("voice_gender", ""), opts.get("voice_age", ""), opts.get("voice_accent", "")
+    )
+    prompt_with_voice = f"{prompt}. Karakter suara/narasi wajib: {voice_spec}" if voice_spec else prompt
+    style_lbl, styled_prompt, style_extra = _resolve_video_visual_style(vstyle, prompt_with_voice)
     job = _new_job(chat_id, "video", f"Video: {prompt[:26]}")
     style_info = f", {style_lbl}" if style_extra else ""
     ref_info = f", {len(imgs)} foto ref" if imgs else ""
@@ -2331,6 +2344,9 @@ def _sb_opts_for(chat_id: int) -> dict:
     o = _session_state(chat_id)["sb_opts"]
     o.setdefault("visual_style", "")
     o.setdefault("story_visual", "")
+    o.setdefault("voice_gender", "")
+    o.setdefault("voice_age", "")
+    o.setdefault("voice_accent", "")
     return o
 
 
@@ -2389,6 +2405,107 @@ def _sb_short_label(val: str) -> str:
     return _SB_SHORT_LABELS.get(val, val or "Bebas (Auto)")
 
 
+_VOICE_GENDERS = storyboard.VOICE_GENDERS
+_VOICE_AGES = storyboard.VOICE_AGES
+_VOICE_ACCENTS = storyboard.VOICE_ACCENTS
+
+
+def _voice_lbl(items: list[tuple[str, str]], val: str) -> str:
+    for k, lbl in items:
+        if k == val:
+            return lbl
+    return val or "Bebas (Auto)"
+
+
+def _voice_summary_short(d: dict) -> str:
+    parts = []
+    if d.get("voice_gender"):
+        parts.append(_voice_lbl(_VOICE_GENDERS, d["voice_gender"]))
+    if d.get("voice_age"):
+        parts.append(_voice_lbl(_VOICE_AGES, d["voice_age"]))
+    if d.get("voice_accent"):
+        parts.append(_voice_lbl(_VOICE_ACCENTS, d["voice_accent"]))
+    return " · ".join(parts)[:24] if parts else "Bebas (Auto)"
+
+
+def _voice_cb(prefix: str, sub: str, arg: str, sb_id: str = "") -> str:
+    return f"{prefix}:{sub}:{arg}:{sb_id}" if sb_id else f"{prefix}:{sub}:{arg}"
+
+
+def _voice_panel_content(target: dict, prefix: str, sb_id: str = "") -> tuple[str, dict]:
+    vg = str(target.get("voice_gender") or "")
+    va = str(target.get("voice_age") or "")
+    vacc = str(target.get("voice_accent") or "")
+    g_row = [
+        {"text": f"{'✅ ' if vg == k else ''}{lbl}", "callback_data": _voice_cb(prefix, "g", str(idx), sb_id)}
+        for idx, (k, lbl) in enumerate(_VOICE_GENDERS)
+    ]
+    a_btns = [
+        {"text": f"{'✅ ' if va == k else ''}{lbl}", "callback_data": _voice_cb(prefix, "a", str(idx), sb_id)}
+        for idx, (k, lbl) in enumerate(_VOICE_AGES)
+    ]
+    a_rows = [a_btns[i:i + 3] for i in range(0, len(a_btns), 3)]
+    acc_lbl = _voice_lbl(_VOICE_ACCENTS, vacc)
+    rows = [
+        g_row,
+        *a_rows,
+        [{"text": f"🗣 Pilih Logat / Aksen: {acc_lbl[:18]}", "callback_data": _voice_cb(prefix, "pick", "acc", sb_id)}],
+        [
+            {"text": "🔄 Reset Suara", "callback_data": _voice_cb(prefix, "rst", "0", sb_id)},
+            {"text": "⬅️ Kembali", "callback_data": _voice_cb(prefix, "back", "0", sb_id)},
+        ],
+    ]
+    spec = storyboard.format_voice_spec(vg, va, vacc)
+    text = (
+        "🎙 <b>Pengaturan Suara (Gender, Umur & Logat)</b>\n\n"
+        f"• Gender: <b>{html.escape(vg or 'Bebas')}</b>\n"
+        f"• Umur Suara: <b>{html.escape(va or 'Bebas')}</b>\n"
+        f"• Logat / Aksen: <b>{html.escape(vacc or 'Bebas')}</b>\n"
+        f"• Ringkasan: <i>{html.escape(spec or 'Bebas — AI menyesuaikan cerita')}</i>\n\n"
+        "Tap langsung tombol <b>Gender</b> atau <b>Umur</b> di bawah, atau tap <b>Pilih Logat</b> untuk melihat daftar semua logat:"
+    )
+    return text, {"inline_keyboard": rows}
+
+
+def _voice_accent_picker_content(target: dict, prefix: str, sb_id: str = "") -> tuple[str, dict]:
+    vacc = str(target.get("voice_accent") or "")
+    rows: list[list[dict]] = []
+    buf: list[dict] = []
+    for idx, (val, lbl) in enumerate(_VOICE_ACCENTS):
+        buf.append({
+            "text": f"{'✅ ' if vacc == val else ''}{lbl}"[:28],
+            "callback_data": _voice_cb(prefix, "acc", str(idx), sb_id),
+        })
+        if len(buf) == 2:
+            rows.append(buf)
+            buf = []
+    if buf:
+        rows.append(buf)
+    rows.append([{"text": "⬅️ Kembali ke Suara", "callback_data": _voice_cb(prefix, "pick", "main", sb_id)}])
+    text = (
+        "🗣 <b>Pilih Logat / Aksen Suara</b>\n\n"
+        f"• Pilihan saat ini: <b>{html.escape(vacc or 'Bebas (Auto)')}</b>\n\n"
+        "Pilih logat atau aksen bahasa untuk suara narator/tokoh:"
+    )
+    return text, {"inline_keyboard": rows}
+
+
+def _apply_voice_choice(target: dict, sub: str, val: str):
+    if sub == "g":
+        idx = int(val)
+        target["voice_gender"] = _VOICE_GENDERS[idx][0] if 0 <= idx < len(_VOICE_GENDERS) else ""
+    elif sub == "a":
+        idx = int(val)
+        target["voice_age"] = _VOICE_AGES[idx][0] if 0 <= idx < len(_VOICE_AGES) else ""
+    elif sub == "acc":
+        idx = int(val)
+        target["voice_accent"] = _VOICE_ACCENTS[idx][0] if 0 <= idx < len(_VOICE_ACCENTS) else ""
+    elif sub == "rst":
+        target["voice_gender"] = ""
+        target["voice_age"] = ""
+        target["voice_accent"] = ""
+
+
 def _sb_picker_content(kind: str, current: str, sb_id: str = "") -> tuple[str, dict]:
     if kind == "style":
         items, title, hint = _SB_VIDEO_STYLES, "🎨 <b>Pilih Jenis Video</b>", "Pilih format/jenis video untuk serial ini:"
@@ -2428,6 +2545,9 @@ def _sb_ai_panel_content(chat_id: int) -> tuple[str, dict]:
     style_lbl = _VIDEO_STYLE_MAP.get(vstyle, ("Auto (Bebas)", "", ""))[0]
     is_story = "story telling" in str(o.get("video_style") or "").lower()
     svis_lbl = o.get("story_visual") or "Bebas (sesuai cerita)"
+    voice_desc = storyboard.format_voice_spec(
+        o.get("voice_gender", ""), o.get("voice_age", ""), o.get("voice_accent", "")
+    )
     n_row = [{"text": f"{'✅ ' if o['num_episodes'] == n else ''}{n} Ep", "callback_data": f"sbopt:num:{n}"} for n in (3, 4, 5, 6)]
     d_row = [{"text": f"{'✅ ' if o['duration'] == d else ''}{d}d", "callback_data": f"sbopt:dur:{d}"} for d in (6, 10, 15, 20, 30)]
     r_row = [{"text": f"{'✅ ' if o['aspect_ratio'] == r else ''}{r}", "callback_data": f"sbopt:ar:{r}"} for r in ("9:16", "16:9", "1:1")]
@@ -2439,8 +2559,9 @@ def _sb_ai_panel_content(chat_id: int) -> tuple[str, dict]:
         f"• Gaya Visual: <b>{style_lbl}</b>\n"
         f"• Jenis Video: <b>{html.escape(o.get('video_style') or 'Bebas — AI menentukan')}</b>\n"
         + (f"• Visual Ilustrasi Story: <b>{html.escape(svis_lbl)}</b>\n" if is_story else "")
-        + f"• Genre Cerita: <b>{html.escape(o.get('genre') or 'Bebas — AI menentukan')}</b>\n\n"
-        "Pilih pengaturan di bawah (tap Jenis Video / Genre untuk melihat semua pilihan), lalu kirimkan <b>ide / premis cerita</b> atau <b>file <code>.txt</code> / <code>.md</code> / <code>.pdf</code> bebas</b>:"
+        + f"• Genre Cerita: <b>{html.escape(o.get('genre') or 'Bebas — AI menentukan')}</b>\n"
+        + f"• Suara / Vokal: <b>{html.escape(voice_desc or 'Bebas — AI menentukan')}</b>\n\n"
+        "Pilih pengaturan di bawah (tap Jenis Video / Genre / Suara untuk melihat semua pilihan), lalu kirimkan <b>ide / premis cerita</b> atau <b>file <code>.txt</code> / <code>.md</code> / <code>.pdf</code> bebas</b>:"
     )
     vs_short = _sb_short_label(o.get("video_style") or "")
     gen_short = _sb_short_label(o.get("genre") or "")
@@ -2453,6 +2574,7 @@ def _sb_ai_panel_content(chat_id: int) -> tuple[str, dict]:
             {"text": f"🎨 Jenis: {vs_short[:15]}", "callback_data": "sbopt:pick:style"},
             {"text": f"🎭 Genre: {gen_short[:15]}", "callback_data": "sbopt:pick:genre"},
         ],
+        [{"text": f"🎙 Suara: {_voice_summary_short(o)}", "callback_data": "sbopt:pick:voice"}],
     ]
     if is_story:
         rows.append([{"text": f"🖼 Visual Story Telling: {_sb_short_label(o.get('story_visual') or '')[:20]}", "callback_data": "sbopt:pick:svis"}])
@@ -2531,6 +2653,7 @@ def _sb_meta_panel(chat_id: int, sb_id: str) -> tuple[str, dict]:
         *([[
             {"text": f"🖼 Visual Story: {_sb_short_label(str(sb.get('story_visual') or ''))[:20]}", "callback_data": f"sb_mpick:svis:{sb_id}"}
         ]] if is_story else []),
+        [{"text": f"🎙 Suara: {_voice_summary_short(sb)}", "callback_data": f"sb_mpick:voice:{sb_id}"}],
         pres_row1,
         pres_row2,
         [{"text": f"🖼 Ref Otomatis Ep: {'ON' if sb.get('auto_ref', True) else 'OFF'}", "callback_data": f"sb_autoref:{sb_id}"}],
@@ -2539,11 +2662,15 @@ def _sb_meta_panel(chat_id: int, sb_id: str) -> tuple[str, dict]:
     if sb.get("pinned_account_id"):
         rows.append([{"text": "🔓 Lepas Kunci Akun Proyek", "callback_data": f"sb_unpin:{sb_id}"}])
     rows.append([{"text": "⬅️ Kembali ke Storyboard", "callback_data": f"sb_view:{sb_id}"}])
+    voice_desc = storyboard.format_voice_spec(
+        sb.get("voice_gender", ""), sb.get("voice_age", ""), sb.get("voice_accent", "")
+    )
     txt = (
         f"🎨 <b>Atur Gaya, Genre & Kontinuitas — {html.escape(str(sb.get('title') or ''))}</b>\n\n"
         f"• Preset Gaya Visual: <b>{style_lbl}</b>\n"
         f"• Jenis Video: <b>{html.escape(str(sb.get('video_style') or 'Bebas'))}</b>\n"
         f"• Genre Cerita: <b>{html.escape(str(sb.get('genre') or 'Bebas'))}</b>\n"
+        f"• Suara / Vokal: <b>{html.escape(voice_desc or 'Bebas')}</b>\n"
         f"• Ref Otomatis antar Episode: <b>{'ON' if sb.get('auto_ref', True) else 'OFF (Teks Murni)'}</b>\n"
         f"• Akun Terkunci: <code>{html.escape(str(sb.get('pinned_account_id') or '- (Otomatis saat render)'))}</code>\n"
         f"• Deskripsi Gaya: <i>{html.escape(str(sb.get('style') or '-')[:180])}</i>\n"
@@ -2577,6 +2704,11 @@ def handle_sb_view(chat_id: int, sb_id: str, msg_id: int | None = None, edit_msg
         extra_meta.append(f"Jenis: <b>{html.escape(str(sb['video_style']))}</b>")
     if sb.get("genre"):
         extra_meta.append(f"Genre: <b>{html.escape(str(sb['genre']))}</b>")
+    sb_voice = storyboard.format_voice_spec(
+        sb.get("voice_gender", ""), sb.get("voice_age", ""), sb.get("voice_accent", "")
+    )
+    if sb_voice:
+        extra_meta.append(f"Suara: <b>{html.escape(sb_voice)}</b>")
     if sb.get("pinned_account_id"):
         extra_meta.append(f"Akun Terkunci: <code>{html.escape(str(sb['pinned_account_id']))}</code>")
     extra_meta_line = f"• {' | '.join(extra_meta)}\n" if extra_meta else ""
@@ -4272,6 +4404,10 @@ def _dispatch_callback(chat_id: int, msg_id: int | None, data: str):
         PENDING_ACTION[chat_id] = "video"
         _, key, val = data.split(":", 2)
         opts = _video_opts_for(chat_id)
+        if key == "pick" and val == "voice":
+            txt, markup = _voice_panel_content(opts, "vvoc")
+            edit_text(chat_id, msg_id, txt, reply_markup=markup, parse_mode="HTML")
+            return
         if key == "dur":
             opts["duration"] = int(val)
         elif key == "ar":
@@ -4282,6 +4418,27 @@ def _dispatch_callback(chat_id: int, msg_id: int | None, data: str):
             opts["visual_style"] = val
         _save_session_state(chat_id)
         txt, markup = _video_panel_content(chat_id)
+        edit_text(chat_id, msg_id, txt, reply_markup=markup, parse_mode="HTML")
+    elif data.startswith("vvoc:") or data.startswith("sbvoc:"):
+        prefix, sub, val = data.split(":", 2)
+        is_sb = prefix == "sbvoc"
+        PENDING_ACTION[chat_id] = "sb_new_ai" if is_sb else "video"
+        target = _sb_opts_for(chat_id) if is_sb else _video_opts_for(chat_id)
+        if sub == "pick":
+            txt, markup = (
+                _voice_accent_picker_content(target, prefix)
+                if val == "acc"
+                else _voice_panel_content(target, prefix)
+            )
+            edit_text(chat_id, msg_id, txt, reply_markup=markup, parse_mode="HTML")
+            return
+        if sub == "back":
+            txt, markup = _sb_ai_panel_content(chat_id) if is_sb else _video_panel_content(chat_id)
+            edit_text(chat_id, msg_id, txt, reply_markup=markup, parse_mode="HTML")
+            return
+        _apply_voice_choice(target, sub, val)
+        _save_session_state(chat_id)
+        txt, markup = _voice_panel_content(target, prefix)
         edit_text(chat_id, msg_id, txt, reply_markup=markup, parse_mode="HTML")
     elif data.startswith("iopt:"):
         PENDING_ACTION[chat_id] = "img"
@@ -4303,8 +4460,11 @@ def _dispatch_callback(chat_id: int, msg_id: int | None, data: str):
         PENDING_ACTION[chat_id] = "sb_new_manual" if is_manual else "sb_new_ai"
         o = _sb_opts_for(chat_id)
         if key == "pick":
-            cur_val = o.get("video_style") or "" if val == "style" else (o.get("story_visual") or "" if val == "svis" else o.get("genre") or "")
-            txt, markup = _sb_picker_content(val, cur_val)
+            if val == "voice":
+                txt, markup = _voice_panel_content(o, "sbvoc")
+            else:
+                cur_val = o.get("video_style") or "" if val == "style" else (o.get("story_visual") or "" if val == "svis" else o.get("genre") or "")
+                txt, markup = _sb_picker_content(val, cur_val)
             edit_text(chat_id, msg_id, txt, reply_markup=markup, parse_mode="HTML")
             return
         if key == "num":
@@ -4436,6 +4596,10 @@ def _dispatch_callback(chat_id: int, msg_id: int | None, data: str):
         _, kind, sb_id = data.split(":", 2)
         sb = storyboard.get_storyboard(sb_id)
         if sb and _can_access_owned(sb, chat_id):
+            if kind == "voice":
+                txt, markup = _voice_panel_content(sb, "sbmvoc", sb_id=sb_id)
+                edit_text(chat_id, msg_id, txt, reply_markup=markup, parse_mode="HTML")
+                return
             if kind == "style":
                 cur_val = str(sb.get("video_style") or "").split(" — Visual ilustrasi:", 1)[0]
             elif kind == "svis":
@@ -4443,6 +4607,23 @@ def _dispatch_callback(chat_id: int, msg_id: int | None, data: str):
             else:
                 cur_val = str(sb.get("genre") or "")
             txt, markup = _sb_picker_content(kind, cur_val, sb_id=sb_id)
+            edit_text(chat_id, msg_id, txt, reply_markup=markup, parse_mode="HTML")
+    elif data.startswith("sbmvoc:"):
+        _, sub, val, sb_id = data.split(":", 3)
+        sb = storyboard.get_storyboard(sb_id)
+        if sb and _can_access_owned(sb, chat_id):
+            if sub == "pick":
+                txt, markup = (
+                    _voice_accent_picker_content(sb, "sbmvoc", sb_id=sb_id)
+                    if val == "acc"
+                    else _voice_panel_content(sb, "sbmvoc", sb_id=sb_id)
+                )
+            elif sub == "back":
+                txt, markup = _sb_meta_panel(chat_id, sb_id)
+            else:
+                _apply_voice_choice(sb, sub, val)
+                storyboard.save_storyboard(sb)
+                txt, markup = _voice_panel_content(sb, "sbmvoc", sb_id=sb_id)
             edit_text(chat_id, msg_id, txt, reply_markup=markup, parse_mode="HTML")
     elif data.startswith("sb_mset:"):
         _, code, idx_s, sb_id = data.split(":", 3)
@@ -5254,6 +5435,9 @@ def _dispatch_message(msg: dict, chat_id: int, user_id: int | None, msg_id: int 
                     visual_style=o.get("visual_style", ""),
                     video_style=v_style_arg,
                     genre=o.get("genre") or "",
+                    voice_gender=o.get("voice_gender") or "",
+                    voice_age=o.get("voice_age") or "",
+                    voice_accent=o.get("voice_accent") or "",
                 )
             else:
                 sb = storyboard.generate_storyboard_via_muse(
@@ -5268,6 +5452,9 @@ def _dispatch_message(msg: dict, chat_id: int, user_id: int | None, msg_id: int 
                     visual_style=o.get("visual_style", ""),
                     video_style=v_style_arg,
                     genre=o.get("genre") or "",
+                    voice_gender=o.get("voice_gender") or "",
+                    voice_age=o.get("voice_age") or "",
+                    voice_accent=o.get("voice_accent") or "",
                 )
             if image_url and "," in image_url:
                 raw_b64 = image_url.split(",", 1)[1]

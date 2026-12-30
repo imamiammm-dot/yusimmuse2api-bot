@@ -82,5 +82,14 @@ with tempfile.TemporaryDirectory() as home:
         ["image"],
     )
     assert "frame pertama" in p_def
-    print("PASS: mode new pakai @Image1 + reference_mode=character & video_style realistis sinkron")
+    sb_voice = dict(
+        sb,
+        video_style="Story telling narasi (suara pencerita + visual ilustrasi)",
+        voice_gender="Perempuan",
+        voice_age="Dewasa muda (19-30 tahun)",
+        voice_accent="Logat Sunda",
+    )
+    pv = storyboard.build_episode_payload(sb_voice, 1)
+    assert "suara Perempuan" in pv["prompt"] and "Logat Sunda" in pv["prompt"] and "19-30" in pv["prompt"], pv["prompt"]
+    print("PASS: mode new pakai @Image1 + reference_mode=character, voice spec, & video_style realistis sinkron")
 print("ALL PASS")

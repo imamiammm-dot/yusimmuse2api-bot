@@ -82,6 +82,49 @@ _VIDEO_STYLE_MAP: dict[str, tuple[str, str, str]] = {
     k: (label, prefix, directive) for k, label, prefix, directive in VIDEO_VISUAL_STYLES
 }
 
+VOICE_GENDERS: list[tuple[str, str]] = [
+    ("", "Bebas (Auto)"),
+    ("Laki-laki", "👨 Laki-laki"),
+    ("Perempuan", "👩 Perempuan"),
+]
+
+VOICE_AGES: list[tuple[str, str]] = [
+    ("", "Bebas (Auto)"),
+    ("Anak-anak (5-11 tahun)", "Anak-anak"),
+    ("Remaja (12-18 tahun)", "Remaja"),
+    ("Dewasa muda (19-30 tahun)", "Dewasa Muda"),
+    ("Dewasa matang (31-50 tahun)", "Dewasa Matang"),
+    ("Orang tua / lansia (55+ tahun)", "Lansia / Tua"),
+]
+
+VOICE_ACCENTS: list[tuple[str, str]] = [
+    ("", "Bebas (Auto)"),
+    ("Indonesia baku / netral", "ID Netral"),
+    ("Indonesia santai / Jakarta", "Jakarta / Gaul"),
+    ("Logat Jawa", "Logat Jawa"),
+    ("Logat Sunda", "Logat Sunda"),
+    ("Logat Betawi", "Logat Betawi"),
+    ("Logat Melayu", "Logat Melayu"),
+    ("Logat Sumatera / Medan / Minang", "Sumatera / Medan"),
+    ("Logat Indonesia Timur (Ambon / Papua / NTT)", "Timur / Ambon"),
+    ("Logat Bali", "Logat Bali"),
+    ("Aksen Inggris Amerika (US)", "Inggris US"),
+    ("Aksen Inggris British (UK)", "Inggris UK"),
+    ("Aksen Jepang", "Aksen Jepang"),
+]
+
+
+def format_voice_spec(gender: str = "", age: str = "", accent: str = "") -> str:
+    """Bangun deskripsi suara (gender, usia, logat) yang ringkas dan konsisten."""
+    parts = []
+    if str(gender or "").strip():
+        parts.append(f"suara {str(gender).strip()}")
+    if str(age or "").strip():
+        parts.append(f"usia {str(age).strip()}")
+    if str(accent or "").strip():
+        parts.append(f"logat/aksen {str(accent).strip()}")
+    return ", ".join(parts)
+
 
 def detect_visual_style_key(text: str) -> str:
     """Deteksi kunci gaya visual (2d/anime/pixel/clay/comic/3d/real) dari teks prompt/gaya."""
@@ -586,6 +629,9 @@ def generate_storyboard_via_muse(
     video_style: str = "",
     genre: str = "",
     style_custom: str = "",
+    voice_gender: str = "",
+    voice_age: str = "",
+    voice_accent: str = "",
 ) -> dict:
     """Minta Muse AI menyusun storyboard serial terstruktur dalam bahasa Indonesia."""
     num_episodes = max(2, min(12, int(num_episodes or 4)))
@@ -624,6 +670,12 @@ def generate_storyboard_via_muse(
         arahan.append(f"Genre cerita WAJIB: {genre.strip()}, sesuaikan alur, dialog, dan suasana dengannya.")
     if style_custom.strip():
         arahan.append(f"Arahan gaya tambahan dari pengguna: {style_custom.strip()}")
+    voice_spec = format_voice_spec(voice_gender, voice_age, voice_accent)
+    if voice_spec:
+        arahan.append(
+            f"Karakter suara narator/tokoh utama WAJIB konsisten di semua episode: {voice_spec}. "
+            "Jelaskan detail suara ini di field \"characters\" dan pastikan dialog/narasi sesuai gaya bicaranya."
+        )
     arahan_txt = ("\n\nArahan pengguna:\n- " + "\n- ".join(arahan)) if arahan else ""
 
     sys_prompt = (
@@ -663,6 +715,9 @@ def generate_storyboard_via_muse(
         )
         sb_fb["video_style"] = video_style.strip()
         sb_fb["genre"] = genre.strip()
+        sb_fb["voice_gender"] = voice_gender.strip()
+        sb_fb["voice_age"] = voice_age.strip()
+        sb_fb["voice_accent"] = voice_accent.strip()
         return save_storyboard(sb_fb)
 
     eps: list[dict] = []
@@ -697,6 +752,9 @@ def generate_storyboard_via_muse(
         "visual_style": resolved_vstyle or detect_visual_style_key(final_style),
         "video_style": video_style.strip(),
         "genre": genre.strip(),
+        "voice_gender": voice_gender.strip(),
+        "voice_age": voice_age.strip(),
+        "voice_accent": voice_accent.strip(),
         "characters": str(parsed.get("characters") or "").strip(),
         "aspect_ratio": aspect_ratio or "16:9",
         "duration": duration,
@@ -776,6 +834,9 @@ def analyze_txt_storyboard(
     visual_style: str = "",
     video_style: str = "",
     genre: str = "",
+    voice_gender: str = "",
+    voice_age: str = "",
+    voice_accent: str = "",
 ) -> dict:
     """Analisa isi file TXT storyboard bebas menjadi proyek siap render.
 
@@ -794,6 +855,7 @@ def analyze_txt_storyboard(
         )
     style_hint = _VIDEO_STYLE_MAP.get(resolved_vstyle, ("", "", ""))[1]
 
+    voice_spec = format_voice_spec(voice_gender, voice_age, voice_accent)
     sys_prompt = (
         "Kamu adalah analis naskah, penulis skenario, dan sutradara serial video AI. "
         "Pengguna mengunggah file TXT berisi storyboard/naskah dalam format bebas "
@@ -811,6 +873,7 @@ def analyze_txt_storyboard(
         + (f"WAJIB pertahankan gaya visual berikut: {style_hint}. " if style_hint else "")
         + (f"Gaya/jenis video: {video_style.strip()}. " if video_style.strip() else "")
         + (f"Genre cerita: {genre.strip()}. " if genre.strip() else "")
+        + (f"Karakter suara narator/tokoh utama WAJIB konsisten: {voice_spec}. " if voice_spec else "")
         + "Prompt visual tiap episode harus detail dan siap render: lokasi, aksi, "
         "ekspresi, gerakan kamera, pencahayaan, dan konsistensi penampilan tokoh. "
         "Gunakan Bahasa Indonesia sebagai bahasa utama, kecuali teks asli berbahasa lain. "
@@ -908,6 +971,9 @@ def analyze_txt_storyboard(
         "visual_style": resolved_vstyle or detect_visual_style_key(final_style),
         "video_style": video_style.strip(),
         "genre": genre.strip(),
+        "voice_gender": voice_gender.strip(),
+        "voice_age": voice_age.strip(),
+        "voice_accent": voice_accent.strip(),
         "characters": str(parsed.get("characters") or "").strip(),
         "aspect_ratio": txt_ratio,
         "duration": txt_duration,
@@ -944,11 +1010,13 @@ def append_episode_via_muse(
         "Balas HANYA JSON valid dengan format:\n"
         '{"title": "Judul Ep Baru", "prompt": "Deskripsi adegan visual, aksi, kamera, dan suara/dialog", "summary": "Ringkasan 1 kalimat"}'
     )
+    voice_spec = format_voice_spec(sb.get("voice_gender", ""), sb.get("voice_age", ""), sb.get("voice_accent", ""))
     user_msg = (
         f"Serial: {sb.get('title')}\n"
         f"Gaya: {sb.get('style')}\n"
         f"Karakter: {sb.get('characters')}\n"
-        f"Episode sebelumnya:\n{history_lines}\n\n"
+        + (f"Karakter suara wajib: {voice_spec}\n" if voice_spec else "")
+        + f"Episode sebelumnya:\n{history_lines}\n\n"
         f"Buatlah Episode {next_num} (durasi {sb.get('duration', 10)} detik, rasio {sb.get('aspect_ratio', '16:9')})."
         + (f"\nArahan tambahan pengguna: {instruction.strip()}" if instruction.strip() else "")
     )
@@ -1092,6 +1160,10 @@ def build_episode_payload(sb: dict, ep_num: int, transition_override: str | None
             "ini dengan jelas; visual mengilustrasikan narasi, tokoh tidak berdialog "
             "dan tidak lip-sync"
         )
+    voice_spec = format_voice_spec(sb.get("voice_gender", ""), sb.get("voice_age", ""), sb.get("voice_accent", ""))
+    if voice_spec:
+        role_lbl = "suara pencerita/narator" if "story telling" in str(sb.get("video_style") or "").lower() else "suara pengisi dialog/narasi utama"
+        ctx_parts.append(f"Karakteristik {role_lbl} WAJIB konsisten: {voice_spec}")
     prev_done = [
         e for e in episodes
         if e.get("num", 0) < ep_num and (e.get("summary") or e.get("prompt"))

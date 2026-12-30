@@ -94,5 +94,26 @@ with tempfile.TemporaryDirectory() as home:
     _, ai_mk2 = telegram_bot._sb_ai_panel_content(777)
     ai_cbs2 = [b["callback_data"] for row in ai_mk2["inline_keyboard"] for b in row]
     assert "sbopt:pick:svis" in ai_cbs2, ai_cbs2
+    assert "sbopt:pick:voice" in ai_cbs2, ai_cbs2
+
+    # 7. Voice picker (gender, age, accent) + callback limit <= 64 bytes
+    _, v_mk = telegram_bot._video_panel_content(777)
+    assert "vopt:pick:voice" in [b["callback_data"] for row in v_mk["inline_keyboard"] for b in row]
+    v_opts = telegram_bot._video_opts_for(777)
+    telegram_bot._apply_voice_choice(v_opts, "g", "1")
+    telegram_bot._apply_voice_choice(v_opts, "a", "3")
+    telegram_bot._apply_voice_choice(v_opts, "acc", "3")
+    assert v_opts["voice_gender"] == "Laki-laki"
+    assert "Dewasa muda" in v_opts["voice_age"]
+    assert v_opts["voice_accent"] == "Logat Jawa"
+    for p_args in ((v_opts, "sbvoc", ""), (v_opts, "sbmvoc", "sb_1234567890")):
+        _, vpanel = telegram_bot._voice_panel_content(*p_args)
+        _, apanel = telegram_bot._voice_accent_picker_content(*p_args)
+        for mk in (vpanel, apanel):
+            for b in (x for r in mk["inline_keyboard"] for x in r):
+                assert len(b["callback_data"].encode("utf-8")) <= 64, b
+    telegram_bot._apply_voice_choice(v_opts, "rst", "0")
+    assert v_opts["voice_gender"] == "" and v_opts["voice_age"] == "" and v_opts["voice_accent"] == ""
+    print("PASS: voice picker (gender, age, accent) & callback limits")
     print("PASS: storyboard button-grid pickers & callback byte limit")
 print("ALL PASS")
