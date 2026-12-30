@@ -32,10 +32,10 @@ VIDEO_VISUAL_STYLES: list[tuple[str, str, str, str]] = [
     (
         "2d",
         "2D Animasi",
-        "2D flat hand-drawn cel animation, strictly flat 2D cartoon illustration",
-        "STRICT VISUAL STYLE: Pure 2D flat hand-drawn cel animation with clean 2D line art and flat 2D shading. "
-        "Gaya wajib animasi 2D datar murni (seperti kartun/film animasi 2D klasik). "
-        "DO NOT render as 3D, NO 3D CGI, NO Pixar/Unreal 3D modeling, NO volumetric 3D depth, NO photorealism, NO live-action.",
+        "2D flat hand-drawn cel animation movie, fluid animated 2D cartoon characters in full continuous motion",
+        "STRICT VISUAL STYLE: Pure 2D flat hand-drawn cel animation video with fluid frame-by-frame character & lip motion, clean 2D line art and flat 2D shading. "
+        "Gaya wajib film animasi 2D datar murni yang bergerak hidup. "
+        "DO NOT render as 3D, NO 3D CGI, NO Pixar/Unreal 3D modeling, NO static illustrations, NO comic panels, NO Ken Burns zoom/pan slideshow, NO burned-in subtitle boxes.",
     ),
     (
         "anime",
@@ -73,9 +73,9 @@ VIDEO_VISUAL_STYLES: list[tuple[str, str, str, str]] = [
     (
         "comic",
         "Komik 2D",
-        "2D comic book graphic novel ink illustration animation",
-        "STRICT VISUAL STYLE: Animated 2D comic book / graphic novel illustration with bold ink outlines and flat 2D/watercolor shading. "
-        "Strictly 2D, NOT 3D CGI.",
+        "animated 2D comic graphic novel film with fluid character motion",
+        "STRICT VISUAL STYLE: Fluid animated 2D comic book / graphic novel movie with bold ink outlines, flat 2D/watercolor shading, and continuous character movement. "
+        "Strictly 2D animated video, NOT 3D CGI, NOT static comic panels or zoom slideshow.",
     ),
 ]
 _VIDEO_STYLE_MAP: dict[str, tuple[str, str, str]] = {

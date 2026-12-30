@@ -17,35 +17,45 @@ _LATIN_HINT_RE = re.compile(r"[A-Za-z]")
 _NON_LATIN_SCRIPT_RE = re.compile(r"[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af\u0400-\u04ff\u0600-\u06ff]")
 
 
-def classify_motion(diffs: list[float]) -> dict:
-    """Klasifikasi gerak dari MAD (mean abs diff) antar-frame berdekatan.
+def classify_motion(diffs: list[float], hist_1s_diffs: list[float] | None = None) -> dict:
+    """Klasifikasi gerak dari MAD antar-frame dan perubahan histogram tiap 1 detik.
 
-    Video slide/diam (akun kena batasan region kadang hanya menghasilkan
-    slideshow gambar diam) punya mayoritas frame nyaris identik. Ambang
-    konservatif agar video normal yang lambat tidak false-positive.
+    Mendeteksi dua jenis video gagal dari akun region-restricted / fallback:
+    1. Frame benar-benar diam/beku (MAD < 0.08 mayoritas frame).
+    2. Slideshow Ken Burns (gambar diam yang cuma di-zoom/pan lambat: MAD kecil
+       tapi seragam > 0.12 sementara distribusi histogram warna 1 detik hampir tetap).
     """
     if not diffs:
-        return {"slide": False, "score": None, "median_mad": None,
-                "identical_frac": None, "low_frac": None, "samples": 0}
+        return {"slide": False, "ken_burns": False, "score": None, "median_mad": None,
+                "identical_frac": None, "low_frac": None, "hist_1s_median": None, "samples": 0}
     ordered = sorted(diffs)
     median = ordered[len(ordered) // 2]
     identical = sum(1 for d in diffs if d < 0.08) / len(diffs)
     low = sum(1 for d in diffs if d < 0.5) / len(diffs)
-    slide = identical >= 0.55 or (median < 0.12 and low >= 0.90)
-    return {"slide": bool(slide), "score": round(float(median), 3),
+    hist_med = None
+    ken_burns = False
+    if hist_1s_diffs and len(hist_1s_diffs) >= 4:
+        h_ord = sorted(hist_1s_diffs)
+        hist_med = round(float(h_ord[len(h_ord) // 2]), 4)
+        ken_burns = (median < 1.15 and hist_med < 0.06)
+    slide = identical >= 0.55 or (median < 0.12 and low >= 0.90) or ken_burns
+    return {"slide": bool(slide), "ken_burns": bool(ken_burns),
+            "score": round(float(median), 3),
             "median_mad": round(float(median), 3),
             "identical_frac": round(identical, 3),
-            "low_frac": round(low, 3), "samples": len(diffs)}
+            "low_frac": round(low, 3),
+            "hist_1s_median": hist_med,
+            "samples": len(diffs)}
 
 
 def motion_qc(clip_path: str, timeout: int = 120) -> dict:
-    """Ukur gerak video: decode kecil grayscale, MAD antar-frame berdekatan.
+    """Ukur gerak video: decode kecil grayscale, MAD antar-frame + histogram per 1 detik.
 
     Gagal mengukur (ffmpeg tidak ada/file rusak) mengembalikan slide=False
     agar generate tidak ikut gagal karena QC.
     """
-    result = {"slide": False, "score": None, "median_mad": None,
-              "identical_frac": None, "low_frac": None, "samples": 0}
+    result = {"slide": False, "ken_burns": False, "score": None, "median_mad": None,
+              "identical_frac": None, "low_frac": None, "hist_1s_median": None, "samples": 0}
     if not os.path.isfile(clip_path) or not shutil.which("ffmpeg"):
         return result
     width, height = 96, 54
@@ -62,11 +72,18 @@ def motion_qc(clip_path: str, timeout: int = 120) -> dict:
     count = len(raw) // frame
     if count < 12:
         return result
+    hist_1s_diffs: list[float] = []
+    dur = probe_duration(clip_path)
+    step = max(12, int(round(count / dur))) if (dur and dur >= 4.0) else 24
     try:
         import numpy as np
-        arr = np.frombuffer(raw[:count * frame], dtype=np.uint8)
-        arr = arr.reshape(count, frame).astype(np.int16)
+        arr_u8 = np.frombuffer(raw[:count * frame], dtype=np.uint8).reshape(count, frame)
+        arr = arr_u8.astype(np.int16)
         diffs = np.abs(np.diff(arr, axis=0)).mean(axis=1).tolist()
+        if count >= step * 5:
+            q = (arr_u8[::step] >> 4)
+            hists = np.array([np.bincount(row, minlength=16) for row in q], dtype=np.float32)
+            hist_1s_diffs = (np.abs(np.diff(hists, axis=0)).sum(axis=1) / float(frame)).tolist()
     except Exception:
         diffs = []
         prev = None
@@ -75,7 +92,20 @@ def motion_qc(clip_path: str, timeout: int = 120) -> dict:
             if prev is not None:
                 diffs.append(sum(abs(a - b) for a, b in zip(cur, prev)) / frame)
             prev = cur
-    return classify_motion([float(d) for d in diffs])
+        if count >= step * 5:
+            idxs = range(0, count, step)
+            hists_py = []
+            for idx in idxs:
+                fr = raw[idx * frame:(idx + 1) * frame]
+                bins = [0] * 16
+                for b in fr:
+                    bins[b >> 4] += 1
+                hists_py.append(bins)
+            hist_1s_diffs = [
+                sum(abs(hists_py[i][k] - hists_py[i + 1][k]) for k in range(16)) / float(frame)
+                for i in range(len(hists_py) - 1)
+            ]
+    return classify_motion([float(d) for d in diffs], [float(h) for h in hist_1s_diffs])
 
 
 def probe_duration(clip_path: str) -> float | None:

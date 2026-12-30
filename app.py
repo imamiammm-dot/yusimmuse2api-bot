@@ -1321,7 +1321,8 @@ def build_video_prompt(r: VideoRequest, kinds: list[str] | None = None) -> str:
             parts.append(f"Buat video baru dari teks (tanpa gambar referensi): hasilkan video (durasi tepat {dur} detik): {user_prompt}")
 
     parts.append("Instruksi kanal: langsung gunakan kanal video bawaan Muse (built-in video channel) untuk membuat dan mengirimkan file video jadinya, "
-                 "tanpa perlu menanyakan konfirmasi koneksi MuseGate. Eksekusi langsung sekali jalan: jangan berhenti menanyakan konfirmasi detail naskah/kecepatan bicara atau menulis opsi revisi saja")
+                 "tanpa perlu menanyakan konfirmasi koneksi MuseGate. Eksekusi langsung sekali jalan: jangan berhenti menanyakan konfirmasi detail naskah/kecepatan bicara atau menulis opsi revisi saja. "
+                 "WAJIB hasilkan video animasi/rekaman bergerak nyata yang hidup dan berkelanjutan (full fluid body, face, lip, & camera motion in every frame) — JANGAN hasilkan slideshow gambar diam, panel komik, atau efek zoom/pan Ken Burns")
     if r.resolution:
         parts.append(f"Spesifikasi kualitas: {r.resolution}")
     if r.extra:
@@ -1776,9 +1777,10 @@ def _run_generation_locked(prompt: str, kind: str, timeout: int,
                         CFG.media_dir, res.get("filename") or "")
                     motion = video_qc.motion_qc(qc_path)
                     res["motion_qc"] = motion
-                    log.info("【QC gerak】akun %s skor MAD median=%s identik=%s slide=%s",
+                    log.info("【QC gerak】akun %s skor MAD median=%s identik=%s hist1s=%s ken_burns=%s slide=%s",
                              cur_acc["id"], motion.get("median_mad"),
-                             motion.get("identical_frac"), motion.get("slide"))
+                             motion.get("identical_frac"), motion.get("hist_1s_median"),
+                             motion.get("ken_burns"), motion.get("slide"))
                     if motion.get("slide"):
                         raise MuseSlideVideoError(
                             "Hasil video cuma gambar slide/diam "
