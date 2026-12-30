@@ -78,4 +78,21 @@ with tempfile.TemporaryDirectory() as home:
     srt = narration_studio.generate_srt_from_segments(proj)
     assert "00:00:00,000 -->" in srt and "Halo selamat pagi" in srt, srt
     print("PASS: narration account lock & SRT generation")
+
+    # 6. Storyboard option pickers (semua pilihan tampil & callback_data <= 64 byte)
+    for kind in ("style", "svis", "genre"):
+        ptxt, pmk = telegram_bot._sb_picker_content(kind, "", sb_id="sb_1234567890")
+        btns = [b for row in pmk["inline_keyboard"] for b in row]
+        assert len(btns) >= 10, (kind, len(btns))
+        for b in btns:
+            assert len(b["callback_data"].encode("utf-8")) <= 64, b
+    _, ai_mk = telegram_bot._sb_ai_panel_content(777)
+    ai_cbs = [b["callback_data"] for row in ai_mk["inline_keyboard"] for b in row]
+    assert "sbopt:pick:style" in ai_cbs and "sbopt:pick:genre" in ai_cbs, ai_cbs
+    o = telegram_bot._sb_opts_for(777)
+    o["video_style"] = "Story telling narasi (suara pencerita + visual ilustrasi)"
+    _, ai_mk2 = telegram_bot._sb_ai_panel_content(777)
+    ai_cbs2 = [b["callback_data"] for row in ai_mk2["inline_keyboard"] for b in row]
+    assert "sbopt:pick:svis" in ai_cbs2, ai_cbs2
+    print("PASS: storyboard button-grid pickers & callback byte limit")
 print("ALL PASS")

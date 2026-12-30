@@ -2368,6 +2368,58 @@ _SB_GENRES = [
     "Sci-fi", "Misteri / thriller", "Sejarah / legenda",
     "Edukasi anak", "Religi / motivasi", "Keluarga",
 ]
+_SB_SHORT_LABELS = {
+    "": "Bebas (Auto)",
+    "Film sinematik realistis": "Film Realistis",
+    "Live action drama TV": "Drama TV Live",
+    "Story telling narasi (suara pencerita + visual ilustrasi)": "Story Telling Narasi",
+    "Stop motion / claymation": "Claymation",
+    "Motion comic / komik bergerak": "Motion Comic",
+    "Wayang / animasi tradisional Indonesia": "Wayang / Tradisional",
+    "Retro / vintage film lama": "Retro / Vintage",
+    "Lukisan / ilustrasi cat air": "Lukisan Cat Air",
+    "Realistis sinematik": "Realistis Sinematik",
+    "Misteri / thriller": "Misteri / Thriller",
+    "Sejarah / legenda": "Sejarah / Legenda",
+    "Religi / motivasi": "Religi / Motivasi",
+}
+
+
+def _sb_short_label(val: str) -> str:
+    return _SB_SHORT_LABELS.get(val, val or "Bebas (Auto)")
+
+
+def _sb_picker_content(kind: str, current: str, sb_id: str = "") -> tuple[str, dict]:
+    if kind == "style":
+        items, title, hint = _SB_VIDEO_STYLES, "🎨 <b>Pilih Jenis Video</b>", "Pilih format/jenis video untuk serial ini:"
+        set_code = "s"
+    elif kind == "svis":
+        items, title, hint = _SB_STORY_VISUALS, "🖼 <b>Pilih Visual Story Telling</b>", "Pilih gaya gambar ilustrasi untuk narasi story telling:"
+        set_code = "v"
+    else:
+        items, title, hint = _SB_GENRES, "🎭 <b>Pilih Genre Cerita</b>", "Pilih genre utama alur cerita:"
+        set_code = "g"
+
+    rows: list[list[dict]] = []
+    buf: list[dict] = []
+    for idx, val in enumerate(items):
+        active = (val == current) or (kind == "style" and val.startswith("Story telling") and current.startswith("Story telling"))
+        lbl = f"{'✅ ' if active else ''}{_sb_short_label(val)}"
+        cb = f"sb_mset:{set_code}:{idx}:{sb_id}" if sb_id else f"sbopt:set_{kind}:{idx}"
+        buf.append({"text": lbl[:30], "callback_data": cb})
+        if len(buf) == 2:
+            rows.append(buf)
+            buf = []
+    if buf:
+        rows.append(buf)
+    back_cb = f"sb_meta_menu:{sb_id}" if sb_id else "act:sb_new_ai"
+    rows.append([{"text": "⬅️ Kembali", "callback_data": back_cb}])
+    text = (
+        f"{title}\n\n"
+        f"• Pilihan saat ini: <b>{html.escape(current or 'Bebas — AI menentukan')}</b>\n\n"
+        f"{hint}"
+    )
+    return text, {"inline_keyboard": rows}
 
 
 def _sb_ai_panel_content(chat_id: int) -> tuple[str, dict]:
@@ -2388,20 +2440,22 @@ def _sb_ai_panel_content(chat_id: int) -> tuple[str, dict]:
         f"• Jenis Video: <b>{html.escape(o.get('video_style') or 'Bebas — AI menentukan')}</b>\n"
         + (f"• Visual Ilustrasi Story: <b>{html.escape(svis_lbl)}</b>\n" if is_story else "")
         + f"• Genre Cerita: <b>{html.escape(o.get('genre') or 'Bebas — AI menentukan')}</b>\n\n"
-        "Pilih pengaturan di bawah, lalu kirimkan <b>ide / premis cerita</b> atau <b>file <code>.txt</code> / <code>.md</code> / <code>.pdf</code> bebas</b> (boleh sertakan <b>foto karakter</b> di pesan yang sama):"
+        "Pilih pengaturan di bawah (tap Jenis Video / Genre untuk melihat semua pilihan), lalu kirimkan <b>ide / premis cerita</b> atau <b>file <code>.txt</code> / <code>.md</code> / <code>.pdf</code> bebas</b>:"
     )
+    vs_short = _sb_short_label(o.get("video_style") or "")
+    gen_short = _sb_short_label(o.get("genre") or "")
     rows = [
         n_row,
         d_row,
         r_row,
         *_sb_style_rows("sbopt", vstyle),
         [
-            {"text": "🎨 Ganti Jenis Video", "callback_data": "sbopt:style:next"},
-            {"text": "🎭 Ganti Genre", "callback_data": "sbopt:genre:next"},
+            {"text": f"🎨 Jenis: {vs_short[:15]}", "callback_data": "sbopt:pick:style"},
+            {"text": f"🎭 Genre: {gen_short[:15]}", "callback_data": "sbopt:pick:genre"},
         ],
     ]
     if is_story:
-        rows.append([{"text": f"🖼 Visual Story Telling: {svis_lbl[:22]}", "callback_data": "sbopt:svis:next"}])
+        rows.append([{"text": f"🖼 Visual Story Telling: {_sb_short_label(o.get('story_visual') or '')[:20]}", "callback_data": "sbopt:pick:svis"}])
     rows.append([{"text": "❌ Batal", "callback_data": "act:sb_menu"}])
     markup = {"inline_keyboard": rows}
     return text, markup
@@ -2457,9 +2511,12 @@ def _sb_meta_panel(chat_id: int, sb_id: str) -> tuple[str, dict]:
     sb = storyboard.get_storyboard(sb_id) or {}
     vstyle = sb.get("visual_style") or ""
     style_lbl = _VIDEO_STYLE_MAP.get(vstyle, ("Auto (Bebas)", "", ""))[0]
+    vs_short = _sb_short_label(str(sb.get("video_style") or "").split(" — Visual ilustrasi:", 1)[0])
+    gen_short = _sb_short_label(str(sb.get("genre") or ""))
+    is_story = "story telling" in str(sb.get("video_style") or "").lower()
     vs_row = [
-        {"text": "🎨 Ganti Jenis Video", "callback_data": f"sb_m_style:{sb_id}"},
-        {"text": "🎭 Ganti Genre", "callback_data": f"sb_m_genre:{sb_id}"},
+        {"text": f"🎨 Jenis: {vs_short[:15]}", "callback_data": f"sb_mpick:style:{sb_id}"},
+        {"text": f"🎭 Genre: {gen_short[:15]}", "callback_data": f"sb_mpick:genre:{sb_id}"},
     ]
     pres_row1 = [
         {"text": f"{'✅ ' if vstyle == k else ''}{lbl}", "callback_data": f"sb_m_vs:{sb_id}:{k}"}
@@ -2471,6 +2528,9 @@ def _sb_meta_panel(chat_id: int, sb_id: str) -> tuple[str, dict]:
     ]
     rows = [
         vs_row,
+        *([[
+            {"text": f"🖼 Visual Story: {_sb_short_label(str(sb.get('story_visual') or ''))[:20]}", "callback_data": f"sb_mpick:svis:{sb_id}"}
+        ]] if is_story else []),
         pres_row1,
         pres_row2,
         [{"text": f"🖼 Ref Otomatis Ep: {'ON' if sb.get('auto_ref', True) else 'OFF'}", "callback_data": f"sb_autoref:{sb_id}"}],
@@ -4242,6 +4302,11 @@ def _dispatch_callback(chat_id: int, msg_id: int | None, data: str):
         is_manual = prefix == "sbmopt"
         PENDING_ACTION[chat_id] = "sb_new_manual" if is_manual else "sb_new_ai"
         o = _sb_opts_for(chat_id)
+        if key == "pick":
+            cur_val = o.get("video_style") or "" if val == "style" else (o.get("story_visual") or "" if val == "svis" else o.get("genre") or "")
+            txt, markup = _sb_picker_content(val, cur_val)
+            edit_text(chat_id, msg_id, txt, reply_markup=markup, parse_mode="HTML")
+            return
         if key == "num":
             o["num_episodes"] = int(val)
         elif key == "dur":
@@ -4255,31 +4320,43 @@ def _dispatch_callback(chat_id: int, msg_id: int | None, data: str):
                     o["story_visual"] = ""
             elif o.get("video_style") and storyboard.detect_visual_style_key(o["video_style"]) != val:
                 o["video_style"] = ""
-        elif key == "style":
-            cur = o.get("video_style") or ""
-            nxt_style = _SB_VIDEO_STYLES[
-                (_SB_VIDEO_STYLES.index(cur) + 1) % len(_SB_VIDEO_STYLES)
-                if cur in _SB_VIDEO_STYLES else 1
-            ]
+        elif key in ("style", "set_style"):
+            if key == "set_style":
+                idx = int(val)
+                nxt_style = _SB_VIDEO_STYLES[idx] if 0 <= idx < len(_SB_VIDEO_STYLES) else ""
+            else:
+                cur = o.get("video_style") or ""
+                nxt_style = _SB_VIDEO_STYLES[
+                    (_SB_VIDEO_STYLES.index(cur) + 1) % len(_SB_VIDEO_STYLES)
+                    if cur in _SB_VIDEO_STYLES else 1
+                ]
             o["video_style"] = nxt_style
             if "story telling" in nxt_style.lower() and o.get("story_visual"):
                 o["visual_style"] = storyboard.detect_visual_style_key(o["story_visual"])
             else:
                 o["visual_style"] = storyboard.detect_visual_style_key(nxt_style) if nxt_style else ""
-        elif key == "svis":
-            cur_sv = o.get("story_visual") or ""
-            nxt_sv = _SB_STORY_VISUALS[
-                (_SB_STORY_VISUALS.index(cur_sv) + 1) % len(_SB_STORY_VISUALS)
-                if cur_sv in _SB_STORY_VISUALS else 1
-            ]
+        elif key in ("svis", "set_svis"):
+            if key == "set_svis":
+                idx = int(val)
+                nxt_sv = _SB_STORY_VISUALS[idx] if 0 <= idx < len(_SB_STORY_VISUALS) else ""
+            else:
+                cur_sv = o.get("story_visual") or ""
+                nxt_sv = _SB_STORY_VISUALS[
+                    (_SB_STORY_VISUALS.index(cur_sv) + 1) % len(_SB_STORY_VISUALS)
+                    if cur_sv in _SB_STORY_VISUALS else 1
+                ]
             o["story_visual"] = nxt_sv
             o["visual_style"] = storyboard.detect_visual_style_key(nxt_sv) if nxt_sv else ""
-        elif key == "genre":
-            cur = o.get("genre") or ""
-            o["genre"] = _SB_GENRES[
-                (_SB_GENRES.index(cur) + 1) % len(_SB_GENRES)
-                if cur in _SB_GENRES else 1
-            ]
+        elif key in ("genre", "set_genre"):
+            if key == "set_genre":
+                idx = int(val)
+                o["genre"] = _SB_GENRES[idx] if 0 <= idx < len(_SB_GENRES) else ""
+            else:
+                cur = o.get("genre") or ""
+                o["genre"] = _SB_GENRES[
+                    (_SB_GENRES.index(cur) + 1) % len(_SB_GENRES)
+                    if cur in _SB_GENRES else 1
+                ]
         _save_session_state(chat_id)
         txt, markup = _sb_manual_panel_content(chat_id) if is_manual else _sb_ai_panel_content(chat_id)
         edit_text(chat_id, msg_id, txt, reply_markup=markup, parse_mode="HTML")
@@ -4355,38 +4432,65 @@ def _dispatch_callback(chat_id: int, msg_id: int | None, data: str):
         if _can_access_owned(storyboard.get_storyboard(sb_id), chat_id):
             txt, markup = _sb_meta_panel(chat_id, sb_id)
             edit_text(chat_id, msg_id, txt, reply_markup=markup, parse_mode="HTML")
+    elif data.startswith("sb_mpick:"):
+        _, kind, sb_id = data.split(":", 2)
+        sb = storyboard.get_storyboard(sb_id)
+        if sb and _can_access_owned(sb, chat_id):
+            if kind == "style":
+                cur_val = str(sb.get("video_style") or "").split(" — Visual ilustrasi:", 1)[0]
+            elif kind == "svis":
+                cur_val = str(sb.get("story_visual") or "")
+            else:
+                cur_val = str(sb.get("genre") or "")
+            txt, markup = _sb_picker_content(kind, cur_val, sb_id=sb_id)
+            edit_text(chat_id, msg_id, txt, reply_markup=markup, parse_mode="HTML")
+    elif data.startswith("sb_mset:"):
+        _, code, idx_s, sb_id = data.split(":", 3)
+        sb = storyboard.get_storyboard(sb_id)
+        if sb and _can_access_owned(sb, chat_id):
+            idx = int(idx_s)
+            if code == "s":
+                nxt = _SB_VIDEO_STYLES[idx] if 0 <= idx < len(_SB_VIDEO_STYLES) else ""
+                if "story telling" in nxt.lower() and sb.get("story_visual"):
+                    sb["video_style"] = f"{nxt} — Visual ilustrasi: {sb['story_visual']}"
+                    sb["visual_style"] = storyboard.detect_visual_style_key(sb["story_visual"])
+                else:
+                    sb["video_style"] = nxt
+                    sb["visual_style"] = storyboard.detect_visual_style_key(nxt) if nxt else ""
+            elif code == "v":
+                nxt_sv = _SB_STORY_VISUALS[idx] if 0 <= idx < len(_SB_STORY_VISUALS) else ""
+                sb["story_visual"] = nxt_sv
+                base_vs = str(sb.get("video_style") or _SB_VIDEO_STYLES[3]).split(" — Visual ilustrasi:", 1)[0]
+                sb["video_style"] = f"{base_vs} — Visual ilustrasi: {nxt_sv}" if nxt_sv else base_vs
+                sb["visual_style"] = storyboard.detect_visual_style_key(nxt_sv) if nxt_sv else ""
+            else:
+                sb["genre"] = _SB_GENRES[idx] if 0 <= idx < len(_SB_GENRES) else ""
+            storyboard.save_storyboard(sb)
+            txt, markup = _sb_meta_panel(chat_id, sb_id)
+            edit_text(chat_id, msg_id, txt, reply_markup=markup, parse_mode="HTML")
     elif data.startswith("sb_m_style:"):
         sb_id = data.split(":", 1)[1]
         sb = storyboard.get_storyboard(sb_id)
         if sb and _can_access_owned(sb, chat_id):
-            cur = sb.get("video_style") or ""
-            nxt_style = _SB_VIDEO_STYLES[
-                (_SB_VIDEO_STYLES.index(cur) + 1) % len(_SB_VIDEO_STYLES)
-                if cur in _SB_VIDEO_STYLES else 1
-            ]
-            sb["video_style"] = nxt_style
-            sb["visual_style"] = storyboard.detect_visual_style_key(nxt_style) if nxt_style else ""
-            storyboard.save_storyboard(sb)
-            txt, markup = _sb_meta_panel(chat_id, sb_id)
+            cur_val = str(sb.get("video_style") or "").split(" — Visual ilustrasi:", 1)[0]
+            txt, markup = _sb_picker_content("style", cur_val, sb_id=sb_id)
             edit_text(chat_id, msg_id, txt, reply_markup=markup, parse_mode="HTML")
     elif data.startswith("sb_m_genre:"):
         sb_id = data.split(":", 1)[1]
         sb = storyboard.get_storyboard(sb_id)
         if sb and _can_access_owned(sb, chat_id):
-            cur = sb.get("genre") or ""
-            sb["genre"] = _SB_GENRES[
-                (_SB_GENRES.index(cur) + 1) % len(_SB_GENRES)
-                if cur in _SB_GENRES else 1
-            ]
-            storyboard.save_storyboard(sb)
-            txt, markup = _sb_meta_panel(chat_id, sb_id)
+            txt, markup = _sb_picker_content("genre", str(sb.get("genre") or ""), sb_id=sb_id)
             edit_text(chat_id, msg_id, txt, reply_markup=markup, parse_mode="HTML")
     elif data.startswith("sb_m_vs:"):
         _, sb_id, vkey = data.split(":", 2)
         sb = storyboard.get_storyboard(sb_id)
         if sb and _can_access_owned(sb, chat_id):
             sb["visual_style"] = vkey
-            if sb.get("video_style") and storyboard.detect_visual_style_key(sb["video_style"]) != vkey:
+            if "story telling" in str(sb.get("video_style") or "").lower():
+                if sb.get("story_visual") and storyboard.detect_visual_style_key(sb["story_visual"]) != vkey:
+                    sb["story_visual"] = ""
+                    sb["video_style"] = str(sb["video_style"]).split(" — Visual ilustrasi:", 1)[0]
+            elif sb.get("video_style") and storyboard.detect_visual_style_key(sb["video_style"]) != vkey:
                 sb["video_style"] = ""
             if vkey and vkey in _VIDEO_STYLE_MAP:
                 sb["style"] = _VIDEO_STYLE_MAP[vkey][1]
