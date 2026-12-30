@@ -69,6 +69,7 @@ from generation_timing import QueuePolicy, QueueSettings, TaskTiming
 from proxy import normalize_server, request_proxy_context, split_proxy_url
 from thumbnails import (VIDEO_FORMATS, ThumbnailUnavailable, clear_thumbnail,
                         source_version, video_thumbnail)
+import narration_studio
 import storyboard
 import video_merge
 import video_qc
@@ -1321,8 +1322,7 @@ def build_video_prompt(r: VideoRequest, kinds: list[str] | None = None) -> str:
             parts.append(f"Buat video baru dari teks (tanpa gambar referensi): hasilkan video (durasi tepat {dur} detik): {user_prompt}")
 
     parts.append("Instruksi kanal: langsung gunakan kanal video bawaan Muse (built-in video channel) untuk membuat dan mengirimkan file video jadinya, "
-                 "tanpa perlu menanyakan konfirmasi koneksi MuseGate. Eksekusi langsung sekali jalan: jangan berhenti menanyakan konfirmasi detail naskah/kecepatan bicara atau menulis opsi revisi saja. "
-                 "WAJIB hasilkan video animasi/rekaman bergerak nyata yang hidup dan berkelanjutan (full fluid body, face, lip, & camera motion in every frame) — JANGAN hasilkan slideshow gambar diam, panel komik, atau efek zoom/pan Ken Burns")
+                 "tanpa menanyakan konfirmasi. Hasilkan video animasi/rekaman bergerak nyata frame demi frame (bukan gambar diam/slideshow zoom-pan)")
     if r.resolution:
         parts.append(f"Spesifikasi kualitas: {r.resolution}")
     if r.extra:
@@ -3530,9 +3530,39 @@ def studio_overview(_=Depends(studio_auth)):
     }
 
 
+@app.get("/studio/api/tasks")
+def studio_tasks(limit: int = 20, _=Depends(studio_auth)):
+    out = []
+    for t in store.list_tasks(max(1, min(50, int(limit)))):
+        res = t.get("result") if isinstance(t.get("result"), dict) else {}
+        url = t.get("url") or res.get("url") or ""
+        out.append({
+            "id": t.get("id"),
+            "kind": t.get("kind"),
+            "status": t.get("status"),
+            "progress": t.get("progress", 0),
+            "account": t.get("account") or "",
+            "url": url,
+            "error": t.get("error") or "",
+            "prompt": (t.get("prompt") or "")[:140],
+            "created_at": t.get("created_at"),
+        })
+    return {"tasks": out}
+
+
 @app.post("/studio/api/images")
 async def studio_images_gen(req: ImageRequest, request: Request, _=Depends(studio_auth)):
     return await images_generations(req, request, _=True)
+
+
+@app.post("/studio/api/images/tasks")
+def studio_create_image_task(req: ImageRequest, _=Depends(studio_auth)):
+    return create_image_task(req, idempotency_key=None, _=True)
+
+
+@app.get("/studio/api/images/tasks/{task_id}")
+def studio_get_image_task(task_id: str, _=Depends(studio_auth)):
+    return get_image_task(task_id, _=True)
 
 
 @app.post("/studio/api/videos")
@@ -3651,21 +3681,35 @@ async def studio_create_storyboard(payload: dict = Body(default={}), _=Depends(s
     ar = str(payload.get("aspect_ratio") or "9:16")
     vstyle = str(payload.get("visual_style") or "")
     vtype = str(payload.get("video_style") or "")
+    genre = str(payload.get("genre") or "")
+    v_gender = str(payload.get("voice_gender") or "")
+    v_age = str(payload.get("voice_age") or "")
+    v_accent = str(payload.get("voice_accent") or "")
+    chars = str(payload.get("characters") or "").strip()
+    style_custom = str(payload.get("style_custom") or "").strip()
     trans = str(payload.get("transition") or "new")
     if trans not in ("new", "lastframe", "extend"):
         trans = "new"
     title = str(payload.get("title") or "").strip()
     if mode == "manual":
-        return await asyncio.to_thread(
+        sb = await asyncio.to_thread(
             storyboard.create_manual_storyboard,
             title=title or "Serial Web",
             episodes_text=prompt,
             duration=dur,
             aspect_ratio=ar,
-            style="",
+            style=style_custom,
+            characters=chars,
             transition=trans,
             visual_style=vstyle,
         )
+        if genre or v_gender or v_age or v_accent:
+            sb["genre"] = genre
+            sb["voice_gender"] = v_gender
+            sb["voice_age"] = v_age
+            sb["voice_accent"] = v_accent
+            storyboard.save_storyboard(sb)
+        return sb
     api_base = f"http://127.0.0.1:{CFG.port}"
     hdrs = {"x-api-key": CFG.api_key} if CFG.api_key else {}
     if mode == "txt_ai":
@@ -3689,11 +3733,145 @@ async def studio_create_storyboard(payload: dict = Body(default={}), _=Depends(s
             aspect_ratio=ar,
             visual_style=vstyle,
             video_style=vtype,
+            genre=genre,
+            style_custom=style_custom,
+            voice_gender=v_gender,
+            voice_age=v_age,
+            voice_accent=v_accent,
         )
-    if sb and sb.get("transition") != trans:
-        sb["transition"] = trans
-        storyboard.save_storyboard(sb)
+    if sb:
+        changed = False
+        if sb.get("transition") != trans:
+            sb["transition"] = trans
+            changed = True
+        if chars and not sb.get("characters"):
+            sb["characters"] = chars
+            changed = True
+        if changed:
+            storyboard.save_storyboard(sb)
     return sb
+
+
+@app.patch("/studio/api/storyboards/{sb_id}")
+def studio_patch_storyboard(sb_id: str, payload: dict = Body(default={}), _=Depends(studio_auth)):
+    sb = storyboard.get_storyboard(sb_id)
+    if not sb:
+        raise HTTPException(404, "Storyboard tidak ditemukan")
+    for k in ("title", "style", "characters", "genre", "video_style", "visual_style",
+              "voice_gender", "voice_age", "voice_accent", "edit_transition", "color_grade", "watermark"):
+        if k in payload:
+            sb[k] = str(payload[k] or "").strip()
+    if "transition" in payload and payload["transition"] in ("new", "lastframe", "extend"):
+        sb["transition"] = payload["transition"]
+    if "auto_ref" in payload:
+        sb["auto_ref"] = bool(payload["auto_ref"])
+    if "burn_sub" in payload:
+        sb["burn_sub"] = bool(payload["burn_sub"])
+    return storyboard.save_storyboard(sb)
+
+
+@app.patch("/studio/api/storyboards/{sb_id}/episodes/{ep_num}")
+def studio_patch_sb_episode(sb_id: str, ep_num: int, payload: dict = Body(default={}), _=Depends(studio_auth)):
+    sb = storyboard.get_storyboard(sb_id)
+    if not sb:
+        raise HTTPException(404, "Storyboard tidak ditemukan")
+    found = None
+    for ep in sb.get("episodes") or []:
+        if ep.get("num") == ep_num:
+            if "title" in payload and str(payload["title"]).strip():
+                ep["title"] = str(payload["title"]).strip()[:120]
+            if "prompt" in payload:
+                ep["prompt"] = str(payload["prompt"] or "").strip()
+                ep["summary"] = ep["prompt"][:160]
+            if "dialog" in payload:
+                ep["dialog"] = str(payload["dialog"] or "").strip()
+            if payload.get("reset_status"):
+                ep["status"] = "pending"
+            found = ep
+            break
+    if not found:
+        raise HTTPException(404, f"Episode {ep_num} tidak ditemukan")
+    storyboard.save_storyboard(sb)
+    return found
+
+
+@app.post("/studio/api/storyboards/{sb_id}/append-ai")
+async def studio_append_sb_episode(sb_id: str, payload: dict = Body(default={}), _=Depends(studio_auth)):
+    sb = storyboard.get_storyboard(sb_id)
+    if not sb:
+        raise HTTPException(404, "Storyboard tidak ditemukan")
+    api_base = f"http://127.0.0.1:{CFG.port}"
+    hdrs = {"x-api-key": CFG.api_key} if CFG.api_key else {}
+    return await asyncio.to_thread(
+        storyboard.append_episode_via_muse,
+        api_base, hdrs, sb_id, hint=str(payload.get("hint") or "").strip(),
+    )
+
+
+@app.post("/studio/api/storyboards/{sb_id}/refs")
+async def studio_add_sb_refs(sb_id: str, request: Request, _=Depends(studio_auth)):
+    sb = storyboard.get_storyboard(sb_id)
+    if not sb:
+        raise HTTPException(404, "Storyboard tidak ditemukan")
+    form = await request.form(max_files=6, max_fields=10)
+    added = 0
+    for fobj in form.getlist("images"):
+        if not fobj or not hasattr(fobj, "read"):
+            continue
+        raw = await fobj.read()
+        if not raw:
+            continue
+        ext = os.path.splitext(getattr(fobj, "filename", "") or "ref.jpg")[1].lower()
+        if ext not in (".jpg", ".jpeg", ".png", ".webp"):
+            ext = ".jpg"
+        sb = await asyncio.to_thread(storyboard.add_ref_image, sb_id, raw, ext)
+        added += 1
+    if not added:
+        raise HTTPException(400, "Unggah minimal 1 gambar referensi karakter")
+    return sb
+
+
+@app.delete("/studio/api/storyboards/{sb_id}/refs")
+def studio_clear_sb_refs(sb_id: str, _=Depends(studio_auth)):
+    sb = storyboard.clear_ref_images(sb_id)
+    if not sb:
+        raise HTTPException(404, "Storyboard tidak ditemukan")
+    return sb
+
+
+@app.post("/studio/api/storyboards/{sb_id}/bgm")
+async def studio_set_sb_bgm(sb_id: str, request: Request, _=Depends(studio_auth)):
+    if not storyboard.get_storyboard(sb_id):
+        raise HTTPException(404, "Storyboard tidak ditemukan")
+    form = await request.form(max_files=2, max_fields=5)
+    fobj = form.get("bgm")
+    if not fobj or not hasattr(fobj, "read"):
+        raise HTTPException(400, "Pilih file audio BGM terlebih dahulu")
+    raw = await fobj.read()
+    ext = os.path.splitext(getattr(fobj, "filename", "") or "bgm.mp3")[1].lower() or ".mp3"
+    path = await asyncio.to_thread(storyboard.set_storyboard_bgm, sb_id, raw, ext)
+    return {"ok": True, "bgm_name": os.path.basename(path or "")}
+
+
+@app.delete("/studio/api/storyboards/{sb_id}/bgm")
+def studio_clear_sb_bgm(sb_id: str, _=Depends(studio_auth)):
+    storyboard.clear_storyboard_bgm(sb_id)
+    return {"ok": True}
+
+
+@app.post("/studio/api/storyboards/{sb_id}/audit")
+async def studio_audit_sb(sb_id: str, payload: dict = Body(default={}), _=Depends(studio_auth)):
+    if not storyboard.get_storyboard(sb_id):
+        raise HTTPException(404, "Storyboard tidak ditemukan")
+    api_base = f"http://127.0.0.1:{CFG.port}"
+    hdrs = {"x-api-key": CFG.api_key} if CFG.api_key else {}
+    return await asyncio.to_thread(
+        storyboard.audit_storyboard_clips,
+        sb_id,
+        run_speech_audit=bool(payload.get("speech_qc", False)),
+        api_base=api_base,
+        auth_headers=hdrs,
+    )
 
 
 @app.post("/studio/api/storyboards/{sb_id}/render/{ep_num}")
@@ -3709,7 +3887,9 @@ async def studio_render_sb_episode(sb_id: str, ep_num: int, _=Depends(studio_aut
     def _on_done(ok: bool, media_fn: str, acc_id: str, tid: str):
         _update_sb_episode_state(sb_id, ep_num, "done" if ok else "failed", tid=tid, media_fn=media_fn, acc_id=acc_id)
 
-    return _start_video_job(req, ref_images=ref_images, on_finished=_on_done)
+    res_job = _start_video_job(req, ref_images=ref_images, on_finished=_on_done)
+    _update_sb_episode_state(sb_id, ep_num, "processing", tid=res_job["id"])
+    return res_job
 
 
 @app.post("/studio/api/storyboards/{sb_id}/render-auto")
@@ -3774,6 +3954,7 @@ async def studio_render_sb_auto(sb_id: str, payload: dict = Body(default={}), _=
                     task = store.create_task("video", req.prompt)
                     tid = task["id"]
                     store.update_task(tid, api_prompt=prompt, queue_elapsed=0.0, progress=10)
+                    _update_sb_episode_state(sb_id, ep_num, "processing", tid=tid)
                     timing = TaskTiming(store, tid)
 
                     def _on_acq():
@@ -3889,6 +4070,14 @@ async def studio_edit_pro(request: Request, _=Depends(studio_auth)):
     tmp_dir = tempfile.mkdtemp(prefix="m2a_webedit_")
     try:
         vid_paths: list[str] = []
+        raw_existing = str(form.get("existing_media") or "").strip()
+        if raw_existing:
+            for item in re.split(r"[\s,]+", raw_existing):
+                fn = os.path.basename(item.strip())
+                if fn:
+                    cand = os.path.join(CFG.media_dir, fn)
+                    if os.path.isfile(cand):
+                        vid_paths.append(cand)
         for idx, vf in enumerate(form.getlist("videos")):
             if not vf or not hasattr(vf, "read"):
                 continue
@@ -3903,7 +4092,7 @@ async def studio_edit_pro(request: Request, _=Depends(studio_auth)):
                 f.write(raw)
             vid_paths.append(p)
         if not vid_paths:
-            raise HTTPException(400, "Minimal unggah 1 file video.")
+            raise HTTPException(400, "Minimal unggah atau pilih 1 file video.")
 
         bgm_path = ""
         bgm_field = form.get("bgm")
@@ -3951,6 +4140,185 @@ async def studio_edit_pro(request: Request, _=Depends(studio_auth)):
         }
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+# ------------------------- Studio Narasi Web API -------------------------
+_NAR_JOBS_LOCK = threading.Lock()
+_NAR_CREATE_JOBS: dict[str, dict] = {}
+_NAR_AUTO_JOBS: dict[str, dict] = {}
+
+
+@app.get("/studio/api/narration")
+def studio_list_narration(_=Depends(studio_auth)):
+    return {"projects": narration_studio.list_projects(include_unowned=True)}
+
+
+@app.post("/studio/api/narration")
+async def studio_create_narration(request: Request, _=Depends(studio_auth)):
+    form = await request.form(max_files=2, max_fields=8)
+    fobj = form.get("audio")
+    if not fobj or not hasattr(fobj, "read"):
+        raise HTTPException(400, "Unggah file audio (.mp3/.m4a/.wav/.ogg) terlebih dahulu")
+    raw = await fobj.read()
+    if not raw:
+        raise HTTPException(400, "File audio kosong")
+    ext = os.path.splitext(getattr(fobj, "filename", "") or "audio.mp3")[1].lower() or ".mp3"
+    theme = str(form.get("theme") or "").strip()
+    ar = str(form.get("aspect_ratio") or "9:16")
+    try:
+        bg_vol = float(form.get("ai_bg_volume") or 0.10)
+    except ValueError:
+        bg_vol = 0.10
+
+    narration_studio.ensure_dirs()
+    aud_path = os.path.join(narration_studio.NAR_ASSETS_DIR, f"web_aud_{uuid.uuid4().hex[:8]}{ext}")
+    with open(aud_path, "wb") as af:
+        af.write(raw)
+
+    job_id = "nj_" + uuid.uuid4().hex[:8]
+    jstate = {"id": job_id, "running": True, "phase": "Mentranskrip audio narasi...", "project_id": "", "error": ""}
+    with _NAR_JOBS_LOCK:
+        _NAR_CREATE_JOBS[job_id] = jstate
+
+    def _run():
+        try:
+            api_base = f"http://127.0.0.1:{CFG.port}"
+            hdrs = {"x-api-key": CFG.api_key} if CFG.api_key else {}
+            proj = narration_studio.create_project_from_audio(
+                api_base, hdrs, aud_path, theme=theme, aspect_ratio=ar, ai_bg_volume=bg_vol,
+                progress_cb=lambda msg: jstate.update({"phase": msg}),
+            )
+            jstate["project_id"] = proj["id"]
+            jstate["phase"] = "Selesai!"
+        except Exception as exc:  # noqa: BLE001
+            jstate["error"] = str(exc)
+            jstate["phase"] = f"Gagal: {exc}"
+        finally:
+            jstate["running"] = False
+
+    threading.Thread(target=_run, daemon=True).start()
+    return jstate
+
+
+@app.get("/studio/api/narration/jobs/{job_id}")
+def studio_nar_create_status(job_id: str, _=Depends(studio_auth)):
+    with _NAR_JOBS_LOCK:
+        st = _NAR_CREATE_JOBS.get(job_id)
+        if not st:
+            raise HTTPException(404, "Job narasi tidak ditemukan")
+        return dict(st)
+
+
+@app.get("/studio/api/narration/{proj_id}")
+def studio_get_narration(proj_id: str, _=Depends(studio_auth)):
+    proj = narration_studio.get_project(proj_id)
+    if not proj:
+        raise HTTPException(404, "Proyek narasi tidak ditemukan")
+    out = dict(proj)
+    with _NAR_JOBS_LOCK:
+        ast = _NAR_AUTO_JOBS.get(proj_id)
+        out["auto_job"] = {k: v for k, v in ast.items() if k != "cancel"} if ast else {"running": False}
+    return out
+
+
+@app.delete("/studio/api/narration/{proj_id}")
+def studio_delete_narration(proj_id: str, _=Depends(studio_auth)):
+    if not narration_studio.delete_project(proj_id):
+        raise HTTPException(404, "Proyek narasi tidak ditemukan")
+    return {"ok": True}
+
+
+@app.post("/studio/api/narration/{proj_id}/insert")
+def studio_nar_insert(proj_id: str, payload: dict = Body(default={}), _=Depends(studio_auth)):
+    prompt = str(payload.get("prompt") or "").strip()
+    if not prompt:
+        raise HTTPException(400, "Deskripsi adegan sisipan tidak boleh kosong")
+    after_num = int(payload.get("after_num") or 1)
+    dur = max(4, min(30, int(payload.get("duration") or 15)))
+    title = str(payload.get("title") or "Sisipan Kisah").strip()[:60]
+    proj = narration_studio.insert_story_after(proj_id, after_num, title=title, prompt=prompt, duration=dur)
+    if not proj:
+        raise HTTPException(404, "Proyek narasi tidak ditemukan")
+    return proj
+
+
+@app.patch("/studio/api/narration/{proj_id}/segments/{seg_num}")
+def studio_nar_patch_seg(proj_id: str, seg_num: int, payload: dict = Body(default={}), _=Depends(studio_auth)):
+    proj = narration_studio.get_project(proj_id)
+    if not proj:
+        raise HTTPException(404, "Proyek narasi tidak ditemukan")
+    for s in proj.get("segments") or []:
+        if s.get("num") == seg_num:
+            if "prompt" in payload:
+                s["prompt"] = str(payload["prompt"] or "").strip()
+                s["status"] = "pending"
+            narration_studio.save_project(proj)
+            return s
+    raise HTTPException(404, f"Segmen {seg_num} tidak ditemukan")
+
+
+@app.post("/studio/api/narration/{proj_id}/render/{seg_num}")
+async def studio_nar_render_seg(proj_id: str, seg_num: int, _=Depends(studio_auth)):
+    proj = narration_studio.get_project(proj_id)
+    if not proj:
+        raise HTTPException(404, "Proyek narasi tidak ditemukan")
+    seg = next((s for s in (proj.get("segments") or []) if s.get("num") == seg_num), None)
+    if not seg:
+        raise HTTPException(404, f"Segmen {seg_num} tidak ditemukan")
+    payload = await asyncio.to_thread(narration_studio.build_segment_payload, proj, seg_num)
+    req = VideoRequest(**payload)
+    ref_images = await asyncio.to_thread(_prepare_reference_images, _video_references(req))
+    seg["status"] = "processing"
+    narration_studio.save_project(proj)
+
+    def _on_done(ok: bool, media_fn: str, acc_id: str, tid: str):
+        cur = narration_studio.get_project(proj_id)
+        if not cur:
+            return
+        cur_seg = next((s for s in (cur.get("segments") or []) if s.get("num") == seg_num), None)
+        if not cur_seg:
+            return
+        if ok and media_fn:
+            raw_path = os.path.join(CFG.media_dir, media_fn)
+            try:
+                mixed_path = narration_studio.mix_segment_audio(cur, cur_seg, raw_path)
+                cur_seg["mixed_video"] = mixed_path
+                mixed_name = f"narseg_{proj_id}_{seg_num}.mp4"
+                shutil.copy2(mixed_path, os.path.join(CFG.media_dir, mixed_name))
+                cur_seg["mixed_media_name"] = mixed_name
+            except Exception as exc:  # noqa: BLE001
+                log.warning("Gagal mix audio segmen %s: %s", seg_num, exc)
+            cur_seg["status"] = "done"
+            cur_seg["raw_filename"] = media_fn
+            if acc_id:
+                cur_seg["account_id"] = acc_id
+                if not cur.get("pinned_account_id"):
+                    cur["pinned_account_id"] = acc_id
+        else:
+            cur_seg["status"] = "failed"
+        cur_seg["task_id"] = tid
+        narration_studio.save_project(cur)
+
+    return _start_video_job(req, ref_images=ref_images, on_finished=_on_done)
+
+
+@app.post("/studio/api/narration/{proj_id}/merge")
+async def studio_nar_merge(proj_id: str, payload: dict = Body(default={}), _=Depends(studio_auth)):
+    proj = narration_studio.get_project(proj_id)
+    if not proj:
+        raise HTTPException(404, "Proyek narasi tidak ditemukan")
+    trans = str(payload.get("transition_style") or proj.get("edit_transition") or "cut")
+    proj["edit_transition"] = trans
+    proj["color_grade"] = str(payload.get("color_grade") or proj.get("color_grade") or "auto")
+    if "burn_subtitles" in payload:
+        proj["burn_subtitles"] = bool(payload["burn_subtitles"])
+    if "watermark" in payload:
+        proj["watermark"] = str(payload["watermark"] or "").strip()[:48]
+    narration_studio.save_project(proj)
+    _, media_name, count = await asyncio.to_thread(
+        narration_studio.merge_project_ffmpeg, proj_id, transition_style=trans
+    )
+    return {"ok": True, "url": f"/v1/media/{media_name}", "filename": media_name, "count": count}
 
 
 

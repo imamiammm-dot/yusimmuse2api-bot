@@ -2134,7 +2134,7 @@ class MuseEngine:
         return bool(cls._QUOTA_EXHAUSTED_WEEKLY_RE.search(clean) or cls._QUOTA_EXHAUSTED_RE.search(clean))
 
     _COMPLETION_CLAIM_GRACE_SEC = 30.0
-    _PENDING_CLAIM_GRACE_SEC = 120.0
+    _PENDING_CLAIM_GRACE_SEC = 45.0
     _MEDIA_NEGATED_RE = re.compile(
         r"[?？]\s*$|(?:生成|撰写|制作)(?:了)?(?:视频|图片|图像)?(?:提示词|文案|脚本|清单|计划|标题)|"
         r"\b(?:generating|creating)\s+(?:(?:a|the|your|video|image)\s+){0,3}(?:prompt|script|plan|outline)\b|"

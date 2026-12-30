@@ -55,9 +55,15 @@ assert r_cr.status_code == 200
 sb_id = r_cr.json()["id"]
 r_det = client.get(f"/studio/api/storyboards/{sb_id}")
 assert r_det.status_code == 200 and "auto_job" in r_det.json()
+assert client.patch(f"/studio/api/storyboards/{sb_id}", json={"auto_ref": False, "genre": "Aksi"}).status_code == 200
+assert client.patch(f"/studio/api/storyboards/{sb_id}/episodes/1", json={"prompt": "Adegan satu revisi", "dialog": "Halo"}).status_code == 200
+assert client.post(f"/studio/api/storyboards/{sb_id}/refs", files=[("images", ("ref.jpg", b"\xff\xd8\xff\xd9", "image/jpeg"))]).status_code == 200
+assert client.delete(f"/studio/api/storyboards/{sb_id}/refs").status_code == 200
 assert client.post(f"/studio/api/storyboards/{sb_id}/render-auto/cancel").status_code == 200
 assert client.delete(f"/studio/api/storyboards/{sb_id}").status_code == 200
-print("PASS: studio public access, storyboard auto_job/script upload, while /admin stays locked")
+assert client.get("/studio/api/tasks").status_code == 200
+assert client.get("/studio/api/narration").status_code == 200
+print("PASS: studio public access, storyboard parity/refs/patch, tasks, narration list, while /admin stays locked")
 
 # 3. Edit Video Pro endpoint (/studio/api/edit-pro) with real clip (tanpa x-api-key saat public)
 with tempfile.TemporaryDirectory() as tmp:
