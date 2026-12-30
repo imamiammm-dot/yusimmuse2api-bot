@@ -1919,8 +1919,10 @@ class MuseEngine:
                         if cur_txt == pending_txt:
                             if pending_since and time.time() - pending_since >= self._PENDING_CLAIM_GRACE_SEC:
                                 clean = self._clean_model_text(cur_txt)
-                                raise MuseGenerationError(
-                                    f"Model mengklaim sedang membuat media tapi >{int(self._PENDING_CLAIM_GRACE_SEC)}s tidak ada kartu video/proses, ganti akun: {clean}"
+                                log.warning("【文本空转】模型声称正在生成但超过 %.0fs 无视频卡片/停止按钮，切换账号: %s",
+                                            self._PENDING_CLAIM_GRACE_SEC, clean[:120])
+                                raise MuseDeliveryError(
+                                    f"Model mengklaim sedang membuat media tapi >{int(self._PENDING_CLAIM_GRACE_SEC)}s belum ada kartu video/proses, ganti akun: {clean}"
                                 )
                         else:
                             pending_txt, pending_since = cur_txt, time.time()
@@ -2132,7 +2134,7 @@ class MuseEngine:
         return bool(cls._QUOTA_EXHAUSTED_WEEKLY_RE.search(clean) or cls._QUOTA_EXHAUSTED_RE.search(clean))
 
     _COMPLETION_CLAIM_GRACE_SEC = 30.0
-    _PENDING_CLAIM_GRACE_SEC = 45.0
+    _PENDING_CLAIM_GRACE_SEC = 120.0
     _MEDIA_NEGATED_RE = re.compile(
         r"[?？]\s*$|(?:生成|撰写|制作)(?:了)?(?:视频|图片|图像)?(?:提示词|文案|脚本|清单|计划|标题)|"
         r"\b(?:generating|creating)\s+(?:(?:a|the|your|video|image)\s+){0,3}(?:prompt|script|plan|outline)\b|"

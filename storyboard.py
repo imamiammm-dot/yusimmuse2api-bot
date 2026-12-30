@@ -1170,12 +1170,12 @@ def build_episode_payload(sb: dict, ep_num: int, transition_override: str | None
     ]
     if prev_done:
         ringkasan = " | ".join(
-            f"Ep {e['num']} {e.get('title') or ''}: {(e.get('summary') or e.get('prompt') or '')[:200]}"
-            for e in prev_done[-6:]
+            f"Ep {e['num']} {e.get('title') or ''}: {(e.get('summary') or e.get('prompt') or '')[:140]}"
+            for e in prev_done[-3:]
         )
         ctx_parts.append(f"Ringkasan episode sebelumnya: {ringkasan}")
     if prev_ep and prev_ep.get("dialog"):
-        ctx_parts.append(f"Dialog episode sebelumnya: {str(prev_ep['dialog'])[:300]}")
+        ctx_parts.append(f"Dialog episode sebelumnya: {str(prev_ep['dialog'])[:140]}")
 
     ref_imgs: list[str] = []
     for rp in sb.get("ref_images") or []:
@@ -1230,22 +1230,9 @@ def build_episode_payload(sb: dict, ep_num: int, transition_override: str | None
             payload["images"] = imgs
             payload["reference_mode"] = "character"
             refs_tok = ", ".join(f"@Image{i}" for i in range(1, len(imgs) + 1))
-            if auto_refs and not ref_imgs:
-                ctx_parts.append(
-                    f"Gunakan {refs_tok} (cuplikan episode sebelumnya) HANYA sebagai referensi wajah, "
-                    f"pakaian tokoh, dan gaya visual — JANGAN jadikan frame awal detik ke-0 dan JANGAN "
-                    f"ulangi latar/komposisi lama; buat adegan baru sesuai deskripsi Episode {ep_num}"
-                )
-            elif auto_refs and ref_imgs:
-                ctx_parts.append(
-                    f"Gunakan {refs_tok} HANYA sebagai referensi konsistensi wajah, pakaian tokoh, dan gaya visual "
-                    f"— JANGAN jadikan frame awal detik ke-0; buat adegan baru sesuai deskripsi Episode {ep_num}"
-                )
-            else:
-                ctx_parts.append(
-                    f"Gunakan {refs_tok} HANYA sebagai referensi konsistensi karakter & gaya visual "
-                    "— JANGAN jadikan frame awal detik ke-0 karena ini adegan baru"
-                )
+            ctx_parts.append(
+                f"Referensi tokoh & gaya: {refs_tok} (adegan baru Episode {ep_num})"
+            )
 
     if sb.get("pinned_account_id"):
         payload["preferred_account_id"] = sb["pinned_account_id"]
