@@ -605,6 +605,21 @@ def generate_storyboard_via_muse(
             "prompt visual, pencahayaan, dan gerakan kamera harus konsisten "
             "dengan gaya ini, dan field \"style\" harus menyebutkannya."
         )
+    if "story telling" in video_style.strip().lower():
+        arahan.append(
+            "Format STORY TELLING NARASI WAJIB: cerita disampaikan suara pencerita "
+            "(voiceover narator) yang sama di semua episode, visual hanya mengilustrasikan "
+            "isi narasi. Tiap episode WAJIB punya field \"dialog\" berisi teks narasi "
+            "pencerita yang diucapkan persis (cukup untuk durasi klip, kira-kira "
+            "2-3 kata per detik), dan prompt visualnya menggambarkan adegan ilustrasi "
+            "narasi itu TANPA dialog tokoh dan tanpa lip-sync. Episode pertama dibuka "
+            "hook yang menarik, episode terakhir ditutup kesimpulan/pesan cerita. "
+            "Field \"characters\" juga mendeskripsikan suara narator (mis. suara pria/"
+            "wanita dewasa, hangat, jelas) agar konsisten. Jenis visual ilustrasi "
+            "mengikuti pilihan pengguna pada gaya video (mis. visual Animasi 3D, "
+            "Kartun 2D, Anime, Realistis sinematik) dan WAJIB konsisten di semua "
+            "episode; jangan diganti realistis bila pengguna memilih selain itu."
+        )
     if genre.strip():
         arahan.append(f"Genre cerita WAJIB: {genre.strip()}, sesuaikan alur, dialog, dan suasana dengannya.")
     if style_custom.strip():
@@ -622,7 +637,7 @@ def generate_storyboard_via_muse(
         '  "style": "Gaya visual tetap (pencahayaan, kamera, tone warna, gaya animasi/realistis)",\n'
         '  "characters": "Deskripsi fisik & pakaian tokoh utama agar konsisten di semua episode",\n'
         '  "episodes": [\n'
-        '    {"num": 1, "title": "Judul Ep 1", "prompt": "Deskripsi adegan visual, aksi, kamera, dan suara/dialog untuk durasi klip", "summary": "Ringkasan 1 kalimat kejadian di Ep 1"}\n'
+        '    {"num": 1, "title": "Judul Ep 1", "prompt": "Deskripsi adegan visual, aksi, kamera, dan suara/dialog untuk durasi klip", "dialog": "Narasi/dialog yang diucapkan di episode ini (opsional)", "summary": "Ringkasan 1 kalimat kejadian di Ep 1"}\n'
         "  ]\n"
         "}"
     )
@@ -630,22 +645,9 @@ def generate_storyboard_via_muse(
         f"Buatkan storyboard serial video {num_episodes} episode (bahasa utama Indonesia, atau sesuaikan dengan bahasa input jika pengguna menulis dalam bahasa Inggris/lainnya) "
         f"(masing-masing berdurasi {duration} detik, rasio {aspect_ratio}) dari ide berikut:\n\n{premise.strip()}{arahan_txt}"
     )
-    r = requests.post(
-        f"{api_base.rstrip('/')}/v1/chat/completions",
-        headers=headers,
-        json={
-            "model": "gpt-4o",
-            "messages": [
-                {"role": "system", "content": sys_prompt},
-                {"role": "user", "content": user_msg},
-            ],
-            "stream": False,
-        },
-        timeout=timeout,
+    reply = _chat_reply(
+        api_base, headers, sys_prompt, user_msg, timeout, label="menyusun storyboard"
     )
-    if r.status_code >= 400:
-        raise RuntimeError(f"Gagal menyusun storyboard ({r.status_code}): {r.text[:300]}")
-    reply = (((r.json().get("choices") or [{}])[0]).get("message") or {}).get("content") or ""
     parsed = _extract_json_block(reply)
     chosen_style = ", ".join(s for s in (video_style.strip(), style_custom.strip()) if s) or style_hint
     if not parsed or not parsed.get("episodes"):
@@ -675,6 +677,7 @@ def generate_storyboard_via_muse(
                 "num": idx,
                 "title": str(item.get("title") or f"Episode {idx}").strip()[:80],
                 "prompt": p,
+                "dialog": str(item.get("dialog") or "").strip(),
                 "summary": str(item.get("summary") or p[:140]).strip(),
                 "status": "pending",
                 "task_id": "",
@@ -684,10 +687,8 @@ def generate_storyboard_via_muse(
     if not eps:
         raise RuntimeError("Muse AI tidak mengembalikan daftar episode yang valid.")
 
-    raw_style = str(parsed.get("style") or "Sinematik, detail tinggi").strip()
-    final_style = (f"{chosen_style}. {raw_style}" if chosen_style and chosen_style.lower() not in raw_style.lower() else raw_style).strip()
-    if resolved_vstyle and not final_style:
-        final_style = style_hint
+    # Gaya pilihan pengguna tidak ditimpa style usulan AI yang bisa bertentangan (mis. 3D CGI vs realistis).
+    final_style = chosen_style or str(parsed.get("style") or style_hint or "Sinematik, detail tinggi").strip()
     sb = {
         "id": _new_sb_id(),
         "owner_id": int(owner_id) if owner_id is not None else None,
@@ -710,24 +711,56 @@ MAX_TXT_EPISODES = 30
 MAX_TXT_ANALYZE_CHARS = 60000
 
 
-def _chat_reply(api_base: str, headers: dict, sys_prompt: str,
-                user_msg: str, timeout: int) -> str:
-    r = requests.post(
-        f"{api_base.rstrip('/')}/v1/chat/completions",
-        headers=headers,
-        json={
-            "model": "gpt-4o",
-            "messages": [
-                {"role": "system", "content": sys_prompt},
-                {"role": "user", "content": user_msg},
-            ],
-            "stream": False,
-        },
-        timeout=timeout,
-    )
-    if r.status_code >= 400:
-        raise RuntimeError(f"Gagal menganalisa file TXT ({r.status_code}): {r.text[:300]}")
-    return (((r.json().get("choices") or [{}])[0]).get("message") or {}).get("content") or ""
+def _chat_reply(
+    api_base: str,
+    headers: dict,
+    sys_prompt: str,
+    user_msg: str,
+    timeout: int,
+    label: str = "menganalisa file TXT",
+) -> str:
+    """Chat ke muse2api dengan retry: timeout token pertama / 5xx dari muse.ai sering sembuh di percobaan berikutnya."""
+    last_err = ""
+    for attempt in range(3):
+        try:
+            r = requests.post(
+                f"{api_base.rstrip('/')}/v1/chat/completions",
+                headers=headers,
+                json={
+                    "model": "gpt-4o",
+                    "messages": [
+                        {"role": "system", "content": sys_prompt},
+                        {"role": "user", "content": user_msg},
+                    ],
+                    "stream": False,
+                },
+                timeout=timeout,
+            )
+        except requests.RequestException as exc:
+            last_err = str(exc)
+            log.warning(
+                "chat storyboard gagal (%s), percobaan %d/3: %s",
+                label,
+                attempt + 1,
+                last_err[:160],
+            )
+            if attempt < 2:
+                time.sleep(3)
+            continue
+        if r.status_code < 400:
+            return (((r.json().get("choices") or [{}])[0]).get("message") or {}).get("content") or ""
+        last_err = f"({r.status_code}): {r.text[:300]}"
+        log.warning(
+            "chat storyboard gagal (%s), percobaan %d/3: %s",
+            label,
+            attempt + 1,
+            last_err[:200],
+        )
+        if r.status_code < 500:
+            break
+        if attempt < 2:
+            time.sleep(3)
+    raise RuntimeError(f"Gagal {label} {last_err}")
 
 
 def analyze_txt_storyboard(
@@ -735,16 +768,21 @@ def analyze_txt_storyboard(
     headers: dict,
     text: str,
     title_hint: str = "",
-    duration: int = 10,
-    aspect_ratio: str = "16:9",
+    duration: int | None = None,
+    aspect_ratio: str = "",
+    transition: str = "",
     timeout: int = 240,
     owner_id: int | None = None,
     visual_style: str = "",
     video_style: str = "",
     genre: str = "",
 ) -> dict:
-    """Analisa isi file TXT storyboard bebas menjadi proyek siap render."""
-    duration = max(4, min(30, int(duration or 10)))
+    """Analisa isi file TXT storyboard bebas menjadi proyek siap render.
+
+    Durasi, rasio, dan transisi diambil dari isi TXT (AI mengekstraknya);
+    argumen duration/aspect_ratio/transition hanya fallback bila TXT tidak menyebutkannya.
+    """
+    fallback_duration = max(4, min(30, int(duration or 10)))
     source_text = (text or "").strip()
     truncated = len(source_text) > MAX_TXT_ANALYZE_CHARS
     analyze_text = source_text[:MAX_TXT_ANALYZE_CHARS]
@@ -765,8 +803,11 @@ def analyze_txt_storyboard(
         "Pertahankan alur, tokoh, dialog penting, dan gaya yang disebut di teks asli; "
         "jangan mengarang alur baru yang menyimpang. Bila teks sudah membagi scene/episode, "
         "ikuti pembagian itu; bila belum, bagi menjadi episode/scene yang masuk akal. "
-        f"Maksimal {MAX_TXT_EPISODES} episode. Tiap episode adalah satu klip video "
-        f"berdurasi sekitar {duration} detik, rasio {aspect_ratio}. "
+        f"Maksimal {MAX_TXT_EPISODES} episode. Durasi tiap episode, rasio video, "
+        "dan transisi antar episode IKUTI yang tertulis di teks asli bila ada "
+        "(mis. durasi 30 detik, rasio 9:16, transisi frame terakhir/lanjutkan video); "
+        "bila teks tidak menyebutkannya, pakai durasi "
+        f"{fallback_duration} detik, rasio {aspect_ratio or '16:9'}, transisi adegan baru. "
         + (f"WAJIB pertahankan gaya visual berikut: {style_hint}. " if style_hint else "")
         + (f"Gaya/jenis video: {video_style.strip()}. " if video_style.strip() else "")
         + (f"Genre cerita: {genre.strip()}. " if genre.strip() else "")
@@ -779,6 +820,9 @@ def analyze_txt_storyboard(
         '  "synopsis": "Sinopsis singkat 1-3 kalimat",\n'
         '  "style": "Gaya visual tetap (pencahayaan, kamera, tone warna, gaya animasi/realistis)",\n'
         '  "characters": "Deskripsi fisik & pakaian tokoh utama agar konsisten di semua episode",\n'
+        '  "duration": 10,\n'
+        '  "aspect_ratio": "16:9",\n'
+        '  "transition": "new",\n'
         '  "episodes": [\n'
         '    {"num": 1, "title": "Judul Ep 1", "prompt": "Deskripsi adegan visual detail siap render", '
         '"dialog": "Dialog/narasi yang diucapkan di episode ini, kosongkan bila tidak ada", '
@@ -809,6 +853,18 @@ def analyze_txt_storyboard(
             "Coba periksa isi file-nya lalu unggah lagi."
         )
 
+    # Durasi/rasio/transisi dari isi TXT (hasil ekstraksi AI), fallback argumen/default bila tidak valid.
+    try:
+        txt_duration = max(4, min(30, int(parsed.get("duration") or fallback_duration)))
+    except (TypeError, ValueError):
+        txt_duration = fallback_duration
+    txt_ratio = str(parsed.get("aspect_ratio") or "").strip()
+    if txt_ratio not in ("16:9", "9:16", "1:1", "3:4", "4:3", "21:9"):
+        txt_ratio = aspect_ratio if aspect_ratio in ("16:9", "9:16", "1:1", "3:4", "4:3", "21:9") else "16:9"
+    txt_transition = str(parsed.get("transition") or "").strip().lower()
+    if txt_transition not in ("new", "lastframe", "extend"):
+        txt_transition = transition if transition in ("new", "lastframe", "extend") else "new"
+
     eps: list[dict] = []
     for item in parsed.get("episodes") or []:
         if len(eps) >= MAX_TXT_EPISODES:
@@ -819,9 +875,9 @@ def analyze_txt_storyboard(
         if not p:
             continue
         try:
-            ep_dur = max(4, min(30, int(item.get("duration") or duration)))
+            ep_dur = max(4, min(30, int(item.get("duration") or txt_duration)))
         except (TypeError, ValueError):
-            ep_dur = duration
+            ep_dur = txt_duration
         num = len(eps) + 1
         eps.append(
             {
@@ -853,9 +909,9 @@ def analyze_txt_storyboard(
         "video_style": video_style.strip(),
         "genre": genre.strip(),
         "characters": str(parsed.get("characters") or "").strip(),
-        "aspect_ratio": aspect_ratio or "16:9",
-        "duration": duration,
-        "transition": "new",
+        "aspect_ratio": txt_ratio,
+        "duration": txt_duration,
+        "transition": txt_transition,
         "ref_images": [],
         "episodes": eps,
         "source": "txt",
@@ -896,22 +952,9 @@ def append_episode_via_muse(
         f"Buatlah Episode {next_num} (durasi {sb.get('duration', 10)} detik, rasio {sb.get('aspect_ratio', '16:9')})."
         + (f"\nArahan tambahan pengguna: {instruction.strip()}" if instruction.strip() else "")
     )
-    r = requests.post(
-        f"{api_base.rstrip('/')}/v1/chat/completions",
-        headers=headers,
-        json={
-            "model": "gpt-4o",
-            "messages": [
-                {"role": "system", "content": sys_prompt},
-                {"role": "user", "content": user_msg},
-            ],
-            "stream": False,
-        },
-        timeout=timeout,
+    reply = _chat_reply(
+        api_base, headers, sys_prompt, user_msg, timeout, label="membuat episode lanjutan"
     )
-    if r.status_code >= 400:
-        raise RuntimeError(f"Gagal membuat episode lanjutan ({r.status_code}): {r.text[:300]}")
-    reply = (((r.json().get("choices") or [{}])[0]).get("message") or {}).get("content") or ""
     parsed = _extract_json_block(reply)
     if parsed and parsed.get("prompt"):
         new_ep = {
@@ -1003,8 +1046,10 @@ def _video_to_ref_data_url(video_path: str) -> str | None:
         subprocess.run(
             [
                 "ffmpeg", "-y", "-sseof", "-12", "-i", video_path,
-                "-c:v", "libx264", "-preset", "veryfast", "-crf", "28",
-                "-c:a", "aac", "-b:a", "96k", out_mp4,
+                "-vf", "scale='min(720,iw)':-2",
+                "-c:v", "libx264", "-preset", "veryfast", "-crf", "30",
+                "-maxrate", "2500k", "-bufsize", "5000k",
+                "-c:a", "aac", "-b:a", "64k", out_mp4,
             ],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
@@ -1031,14 +1076,22 @@ def build_episode_payload(sb: dict, ep_num: int, transition_override: str | None
     trans = transition_override or sb.get("transition") or "new"
 
     ctx_parts = [f"Serial: {sb.get('title')} (Episode {ep_num}/{len(episodes)}: {ep.get('title')})"]
-    if sb.get("style"):
+    if sb.get("video_style"):
+        # Pilihan jenis video pengguna yang berkuasa; field style lama bisa berisi tag bertentangan.
+        ctx_parts.append(f"Gaya/jenis video WAJIB: {sb['video_style']}")
+    elif sb.get("style"):
         ctx_parts.append(f"Gaya visual tetap: {sb['style']}")
     if sb.get("characters"):
         ctx_parts.append(f"Karakter tetap: {sb['characters']}")
-    if sb.get("video_style"):
-        ctx_parts.append(f"Gaya/jenis video: {sb['video_style']}")
     if sb.get("genre"):
         ctx_parts.append(f"Genre: {sb['genre']}")
+    if "story telling" in str(sb.get("video_style") or "").lower():
+        ctx_parts.append(
+            "Format story telling narasi: suara pencerita (voiceover narator) yang "
+            "sama seperti episode sebelumnya mengucapkan teks narasi/dialog episode "
+            "ini dengan jelas; visual mengilustrasikan narasi, tokoh tidak berdialog "
+            "dan tidak lip-sync"
+        )
     prev_done = [
         e for e in episodes
         if e.get("num", 0) < ep_num and (e.get("summary") or e.get("prompt"))
@@ -1073,9 +1126,9 @@ def build_episode_payload(sb: dict, ep_num: int, transition_override: str | None
             payload["video_mode"] = "extend"
             if ref_imgs:
                 payload["images"] = ref_imgs[:3]
-                ctx_parts.append("Pertahankan penampilan tokoh sesuai @Image1 dan lanjutkan mulus dari akhir @Video1")
+                ctx_parts.append(f"Pertahankan penampilan tokoh sesuai @Image1 dan lanjutkan mulus dari akhir @Video1. Durasi video BARU ini tepat {payload['duration']} detik penuh, tidak termasuk @Video1, jangan dipersingkat")
             else:
-                ctx_parts.append("Lanjutkan adegan secara mulus dari detik terakhir @Video1")
+                ctx_parts.append(f"Lanjutkan adegan secara mulus dari detik terakhir @Video1. Durasi video BARU ini tepat {payload['duration']} detik penuh, tidak termasuk @Video1, jangan dipersingkat")
     elif trans == "lastframe" and prev_file and os.path.isfile(prev_file):
         frame_url = _extract_last_frame_data_url(prev_file)
         imgs = ([frame_url] if frame_url else []) + ref_imgs
@@ -1103,6 +1156,7 @@ def build_episode_payload(sb: dict, ep_num: int, transition_override: str | None
         imgs = (ref_imgs + auto_refs)[:4]
         if imgs:
             payload["images"] = imgs
+            payload["reference_mode"] = "character"
             refs_tok = ", ".join(f"@Image{i}" for i in range(1, len(imgs) + 1))
             if auto_refs and not ref_imgs:
                 ctx_parts.append(

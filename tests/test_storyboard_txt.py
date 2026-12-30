@@ -11,6 +11,9 @@ GOOD = json.dumps({
     "synopsis": "Kucing oren menjaga pasar malam.",
     "style": "Sinematik hangat",
     "characters": "Kucing oren gemuk kalung merah",
+    "duration": 30,
+    "aspect_ratio": "9:16",
+    "transition": "lastframe",
     "episodes": [
         {"num": 1, "title": "Pasar Dibuka", "prompt": "Kucing oren berjalan di pasar malam",
          "dialog": "Meong!", "summary": "Pembuka", "duration": 8},
@@ -49,6 +52,8 @@ def test_analyze_txt_ok():
     assert sb["episodes"][0]["dialog"] == "Meong!"
     assert sb["episodes"][1]["duration"] == 30
     assert sb["episodes"][1]["num"] == 2
+    assert sb["duration"] == 30 and sb["aspect_ratio"] == "9:16"
+    assert sb["transition"] == "lastframe"
 
 
 def test_analyze_txt_retry_repair():

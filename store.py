@@ -623,6 +623,13 @@ class Store:
                     and a.get("enabled", True) and a.get("cookies")]
             if not live:
                 return None
+            # Akun yang workspace-nya tidak teralokasi (halaman muse.ai
+            # crash "Something went wrong") dilewati sementara; kalau semua
+            # sedang ditandai, tetap coba yang paling lama ditandai.
+            ready_live = [a for a in live
+                          if (a.get("session_unavailable_until") or 0) <= now]
+            if ready_live:
+                live = ready_live
             blocked = set(exclude_ids or [])
             if exclude_id:
                 blocked.add(exclude_id)
@@ -695,6 +702,31 @@ class Store:
                 acc["use_count"] = acc.get("use_count", 0) + 1
                 _write(self.cfg.accounts_file, self.accounts)
             return acc
+
+    def mark_session_unavailable(self, aid: str, cooldown: int = 1800) -> int:
+        """Workspace muse.ai tidak teralokasi: lewati akun ini sementara
+        (bukan dihapus/dinonaktifkan) supaya generate pindah ke akun sehat."""
+        with _LOCK:
+            until = int(time.time()) + max(60, int(cooldown))
+            for a in self.accounts:
+                if a["id"] == aid:
+                    a["session_unavailable_until"] = until
+                    a["note"] = ("⚠️ Workspace muse.ai tidak teralokasi, akun "
+                                 "dilewati sementara sampai "
+                                 + time.strftime("%H:%M", time.localtime(until)))
+                    a["checked_at"] = int(time.time())
+            _write(self.cfg.accounts_file, self.accounts)
+            return until
+
+    def clear_session_unavailable(self, aid: str):
+        with _LOCK:
+            changed = False
+            for a in self.accounts:
+                if a["id"] == aid and a.get("session_unavailable_until"):
+                    a["session_unavailable_until"] = 0
+                    changed = True
+            if changed:
+                _write(self.cfg.accounts_file, self.accounts)
 
     def touch_keepalive(self, aid: str, ok: bool | None = True, note: str = ""):
         """ok=None 仅记录未确认的检测；保留上次账号状态、成功保活时间和有效期。"""

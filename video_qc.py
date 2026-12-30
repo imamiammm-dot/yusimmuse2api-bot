@@ -78,6 +78,36 @@ def motion_qc(clip_path: str, timeout: int = 120) -> dict:
     return classify_motion([float(d) for d in diffs])
 
 
+def probe_duration(clip_path: str) -> float | None:
+    """Durasi file video (detik) via ffprobe; None bila gagal diukur."""
+    if not os.path.isfile(clip_path) or not shutil.which("ffprobe"):
+        return None
+    try:
+        proc = subprocess.run(
+            ["ffprobe", "-v", "error", "-show_entries", "format=duration",
+             "-of", "csv=p=0", clip_path],
+            capture_output=True, timeout=30, check=False)
+        return float((proc.stdout or b"").decode().strip())
+    except (subprocess.TimeoutExpired, OSError, ValueError):
+        return None
+
+
+def duration_qc(clip_path: str, requested: float | None) -> dict:
+    """Cek hasil tidak jauh lebih pendek dari durasi yang diminta.
+
+    Transisi extend kadang membuat model memersingkat hasil bertahap
+    (minta 30 detik keluar 20 lalu 10). Hasil di bawah 70% durasi
+    permintaan dianggap kependekan dan layak dicoba ulang akun lain.
+    Gagal mengukur = tidak menolak, agar QC tidak menggagalkan generate.
+    """
+    actual = probe_duration(clip_path)
+    result = {"requested": requested, "actual": actual, "too_short": False}
+    if not requested or actual is None:
+        return result
+    result["too_short"] = actual < max(4.0, float(requested) * 0.7)
+    return result
+
+
 def _parse_intervals(text: str, start_pat: str, end_pat: str, total_dur: float) -> list[tuple[float, float]]:
     starts = [float(m.group(1)) for m in re.finditer(start_pat, text)]
     ends = [float(m.group(1)) for m in re.finditer(end_pat, text)]

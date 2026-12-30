@@ -1051,6 +1051,39 @@ class MuseEngine:
             time.sleep(0.1)
         return False
 
+    def _page_crashed(self, page: CDP) -> bool:
+        try:
+            return page.js(
+                "(function(){var b=document.body?document.body.innerText:'';"
+                "return b.indexOf('Something went wrong')!==-1"
+                "&&!document.querySelector('textarea');})()") is True
+        except Exception:
+            return False
+
+    def _stable_page(self, page: CDP) -> bool:
+        """Textarea bisa muncul sesaat lalu halaman crash 'Something went
+        wrong' (workspace tidak teralokasi). Tunggu sebentar, klik Try
+        again sekali, dan hanya anggap siap kalau tetap stabil."""
+        for round_no in range(2):
+            time.sleep(2.5)
+            if not self._page_crashed(page):
+                try:
+                    if page.js("!!document.querySelector('textarea')"):
+                        return True
+                except Exception:
+                    pass
+                return self._wait_ws_ready(page, timeout=5.0) and not self._page_crashed(page)
+            if round_no == 0:
+                log.warning("halaman muse.ai crash (Something went wrong), klik Try again")
+                try:
+                    page.js("(function(){var b=[...document.querySelectorAll('button')]"
+                            ".find(function(x){return /try again/i.test(x.innerText||'')});"
+                            "if(b)b.click();})()")
+                except Exception:
+                    pass
+                self._wait_ws_ready(page, timeout=15.0)
+        return False
+
     _HAS_STOP_EXPR = (
         "(function(){"
         "var sb=document.querySelector('[data-testid=\"hatch-composer-stop-button\"]');"
@@ -1142,7 +1175,7 @@ class MuseEngine:
                 and getattr(self._ensure_local(), "proxy_config", None) == proxy
                 and (account_id is None or getattr(self, "current_acc_id", None) == account_id)):
             try:
-                if self.page.js("!!document.querySelector('textarea')") and self._wait_ws_ready(self.page, timeout=8.0):
+                if self.page.js("!!document.querySelector('textarea')") and self._wait_ws_ready(self.page, timeout=8.0) and self._stable_page(self.page):
                     return self.page
             except Exception:
                 pass
@@ -1187,11 +1220,12 @@ class MuseEngine:
         login_wait = 60.0 if _raw_lw is None else float(_raw_lw)
         if login_wait > 20.0:
             first_wait = min(45.0, login_wait * 0.5)
-            if self._wait_ws_ready(page, timeout=first_wait):
+            if self._wait_ws_ready(page, timeout=first_wait) and self._stable_page(page):
                 self.current_acc_id = account_id
                 return page
             try:
-                early_body = (page.js("document.body ? document.body.innerText.slice(0,1200) : ''") or "").lower()
+                raw_eb = page.js("document.body ? document.body.innerText.slice(0,1200) : ''")
+                early_body = raw_eb.lower() if isinstance(raw_eb, str) else ""
             except Exception:
                 early_body = ""
             fast_fail = (
@@ -1206,19 +1240,24 @@ class MuseEngine:
                     page.send("Page.navigate", {"url": "https://muse.ai/thread/new"})
                 except Exception:
                     pass
-                if self._wait_ws_ready(page, timeout=rest_wait):
+                if self._wait_ws_ready(page, timeout=rest_wait) and self._stable_page(page):
                     self.current_acc_id = account_id
                     return page
-        elif self._wait_ws_ready(page, timeout=login_wait):
+        elif self._wait_ws_ready(page, timeout=login_wait) and self._stable_page(page):
             self.current_acc_id = account_id
             return page
         try:
-            body = (page.js("document.body ? document.body.innerText.slice(0,1200) : ''") or "").lower()
+            raw_b = page.js("document.body ? document.body.innerText.slice(0,1200) : ''")
+            body = raw_b.lower() if isinstance(raw_b, str) else ""
         except Exception:
             body = ""
         self._close_page()
         if proxy and re.search(r"err_(?:proxy|tunnel)|proxy authentication|代理认证失败", body, re.I):
             raise MuseProxyError("账号代理浏览器连接失败，请检查节点或认证；未回退直连")
+        if "something went wrong" in body:
+            raise MuseSessionUnavailable(
+                "halaman muse.ai crash (Something went wrong), workspace "
+                "akun ini tidak teralokasi; ganti akun")
         if "connecting..." in body:
             raise MuseGenerationError("页面网关连接超时 (Connecting...)，正在自动切换账号")
         # Distinguish an expired session from a page that never became ready.
@@ -1505,11 +1544,29 @@ class MuseEngine:
             pass
         time.sleep(0.1)
 
-        rect = self.page.js(
-            "(function(){var t=document.querySelector('textarea');if(!t)return null;"
-            "var r=t.getBoundingClientRect();"
-            "return JSON.stringify({x:Math.round(r.left+r.width/2),"
-            "y:Math.round(r.top+r.height/2)});})()")
+        def _rect():
+            return self.page.js(
+                "(function(){var t=document.querySelector('textarea');if(!t)return null;"
+                "var r=t.getBoundingClientRect();"
+                "return JSON.stringify({x:Math.round(r.left+r.width/2),"
+                "y:Math.round(r.top+r.height/2)});})()")
+        rect = _rect()
+        if not rect and self._page_crashed(self.page):
+            # Crash workspace: Try again sekali; kalau crash lagi, ini akun
+            # bermasalah, bukan prompt — lempar SessionUnavailable agar
+            # pemanggil pindah akun, bukan gagal total.
+            try:
+                self.page.js("(function(){var b=[...document.querySelectorAll('button')]"
+                             ".find(function(x){return /try again/i.test(x.innerText||'')});"
+                             "if(b)b.click();})()")
+            except Exception:
+                pass
+            if self._wait_ws_ready(self.page, timeout=15.0) and self._stable_page(self.page):
+                rect = _rect()
+            if not rect:
+                raise MuseSessionUnavailable(
+                    "找不到聊天输入框: halaman muse.ai crash (Something went "
+                    "wrong), workspace akun ini tidak teralokasi; ganti akun")
         if not rect:
             raise MuseGenerationError("找不到聊天输入框")
         c = json.loads(rect)

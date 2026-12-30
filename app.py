@@ -137,6 +137,10 @@ class MuseCancelledError(MuseGenerationError):
 
 class MuseSlideVideoError(MuseGenerationError):
     """Hasil video terdeteksi cuma gambar slide/diam (dugaan blokir region)."""
+
+
+class MuseShortVideoError(MuseGenerationError):
+    """Hasil video jauh lebih pendek dari durasi yang diminta."""
 log.setLevel(logging.INFO)
 if not log.handlers:
     _h = logging.StreamHandler(sys.stdout)
@@ -464,7 +468,8 @@ def _persist_session_cookies(acc_id: str, cookies: dict, cookies_exp: dict | Non
 engine.cookie_sink = _persist_session_cookies
 
 
-def _renew_and_persist(acc_id: str, wake_vm: bool = True, force: bool = False) -> dict | None:
+def _renew_and_persist(acc_id: str, wake_vm: bool = True, force: bool = False,
+                       raise_unavailable: bool = False) -> dict | None:
     """调用双层静默续签（One-Tap 30d 免密续签 + /api/session 48h VM 续签）并写回 store。
     近期（10分钟内）已续签、状态正常且无需 One-Tap 续签的账号直接复用。"""
     acc = store.get_account(acc_id)
@@ -490,6 +495,7 @@ def _renew_and_persist(acc_id: str, wake_vm: bool = True, force: bool = False) -
                                  ok=True if res.get("ok") else acc.get("ok"),
                                  synced_at=int(now))
             ot_tag = " · 免密续签30天" if res.get("one_tap_renewed") else ""
+            store.clear_session_unavailable(acc_id)
             store.touch_keepalive(acc_id, True, f"会话正常{ot_tag} (VM: {res.get('vm_state') or 'RUNNING'})")
     except MuseAuthError as exc:
         store.mark(acc_id, False, str(exc))
@@ -500,8 +506,11 @@ def _renew_and_persist(acc_id: str, wake_vm: bool = True, force: bool = False) -
         _persist_session_cookies(acc_id, exc.cookies, exc.cookies_exp)
         # The page load right after must not renew again with the pre-rotation cookie.
         engine._last_http_renew[acc_id] = now
+        store.mark_session_unavailable(acc_id)
         log.warning("HTTP 预续签账号 %s 未分配工作区%s: %s", acc_id,
                     "（已保存轮换后的 cookie）" if exc.rotated else "", exc)
+        if raise_unavailable:
+            raise
     except Exception as exc:
         log.warning("HTTP 预续签账号 %s 异常: %s", acc_id, exc)
     return store.get_account(acc_id)
@@ -529,7 +538,8 @@ def safe_chat_stream(cookies: dict, prompt: str, expires: dict | None,
             if not slot_acquired:
                 q.put(("error", MuseGenerationError("等待对话并发槽位超时")))
                 return
-            for attempt in range(2):
+            tried_chat_ids: set[str] = set()
+            for attempt in range(16):
                 if stop_event.is_set():
                     return
                 if attempt > 0:
@@ -538,6 +548,7 @@ def safe_chat_stream(cookies: dict, prompt: str, expires: dict | None,
                         leased_id = None
                     try:
                         alt = ACCOUNT_POOL.acquire(rotate=True, force_rotate=True, timeout=timeout,
+                                                   extra_exclude=tried_chat_ids,
                                                    owner_id=owner_id, include_unowned=include_unowned)
                     except Exception:
                         break
@@ -558,7 +569,8 @@ def safe_chat_stream(cookies: dict, prompt: str, expires: dict | None,
                 try:
                     if cur_id:
                         _bind_account_proxy(store.get_account(cur_id) or {})
-                        refreshed = _renew_and_persist(cur_id, wake_vm=True, force=(attempt > 0))
+                        refreshed = _renew_and_persist(cur_id, wake_vm=True, force=True,
+                                                       raise_unavailable=True)
                         if refreshed:
                             cur_cookies = refreshed["cookies"]
                             cur_exp = refreshed.get("cookies_exp")
@@ -587,11 +599,20 @@ def safe_chat_stream(cookies: dict, prompt: str, expires: dict | None,
                         break
                 except Exception as exc:
                     last_exc = exc
+                    if cur_id:
+                        tried_chat_ids.add(cur_id)
+                    if _is_session_unavailable_error(exc) and cur_id:
+                        store.mark_session_unavailable(cur_id)
                     try:
                         engine.reset_thread()
                     except Exception:
                         pass
                     if yielded:
+                        break
+                    session_like = (_is_session_unavailable_error(exc)
+                                    or "首字响应超时" in str(exc)
+                                    or "找不到聊天输入框" in str(exc))
+                    if not session_like and attempt >= 1:
                         break
             if last_exc is not None:
                 q.put(("error", last_exc))
@@ -664,6 +685,9 @@ class VideoRequest(BaseModel):
     image_url: Any = None
     reference_image: str | None = None
     preferred_account_id: str | None = None
+    # "character": gambar hanya referensi tokoh/gaya, BUKAN frame awal
+    # (mode Scene Baru storyboard). Kosong = perilaku lama (frame pertama).
+    reference_mode: str | None = None
 
 
 class ChatMessage(BaseModel):
@@ -1227,7 +1251,15 @@ def build_video_prompt(r: VideoRequest, kinds: list[str] | None = None) -> str:
     refs = _video_references(r)
     has_ref = bool(refs)
     kinds = kinds or ["image"] * len(refs)
-    if any(k != "image" for k in kinds):
+    if (r.reference_mode or "").strip().lower() == "character" and refs:
+        reference_instruction = (
+            f"Buat video scene BARU berdasarkan {len(refs)} gambar referensi yang saya unggah "
+            f"({_reference_legend(kinds)}). Gambar referensi HANYA untuk identitas "
+            "tokoh (wajah, rambut, pakaian) dan gaya visual: JANGAN jadikan gambar "
+            "referensi mana pun sebagai frame pertama/frame awal detik ke-0, jangan "
+            "tiru komposisi, latar, atau pose gambar referensi; mulai dari adegan "
+            "baru sesuai prompt, jangan pakai gambar lama")
+    elif any(k != "image" for k in kinds):
         reference_instruction = (
             f"Buat video berdasarkan materi referensi yang saya unggah ({_describe_kinds(kinds)}) "
             f"({_reference_legend(kinds)}; hanya gunakan lampiran yang baru diunggah ini, jangan pakai materi lama)")
@@ -1247,7 +1279,7 @@ def build_video_prompt(r: VideoRequest, kinds: list[str] | None = None) -> str:
     mode_note = video_mode_instruction(r.video_mode, kinds)
     if mode_note:
         reference_instruction = f"{reference_instruction}; {mode_note}"
-    has_ref_token = bool(has_ref and _REFERENCE_TOKEN.search(user_prompt))
+    has_ref_token = bool(has_ref and (_REFERENCE_TOKEN.search(user_prompt) or (r.reference_mode or "").strip().lower() == "character"))
     gen_word = "video" if (has_ref_token or not all(k == "image" for k in kinds)) else "video dari gambar"
     is_vertical = ratio == "9:16"
 
@@ -1567,6 +1599,18 @@ def _is_video_quota_7d_error(exc: BaseException | None) -> bool:
     return exc is not None and bool(_VIDEO_QUOTA_7D_RE.search(str(exc)))
 
 
+def _is_session_unavailable_error(exc: BaseException | None) -> bool:
+    """Workspace akun tidak teralokasi: halaman crash / kotak chat hilang.
+    Ini masalah akun, bukan prompt — tandai akun dan pindah ke akun lain."""
+    if exc is None:
+        return False
+    if isinstance(exc, MuseSessionUnavailable):
+        return True
+    txt = str(exc)
+    return ("找不到聊天输入框" in txt or "Something went wrong" in txt
+            or "未分配工作区" in txt or "status=unavailable" in txt)
+
+
 def _run_generation_locked(prompt: str, kind: str, timeout: int,
                     account_id: str | None = None, on_progress=None,
                     reference_image: str | None = None,
@@ -1609,15 +1653,17 @@ def _run_generation_locked(prompt: str, kind: str, timeout: int,
         # Two attempts for ordinary failures; quota exhaustion gets up to QUOTA_RETRIES
         # instant failovers onto fresh accounts; unacknowledged gateway delivery gets
         # DELIVERY_RETRIES extra failovers preferring a different exit; global 503 gets BUSY_RETRIES.
-        attempt_limit, busy_used, quota_used, delivery_used, attempt, first_busy = 2, 0, 0, 0, -1, None
+        attempt_limit, busy_used, quota_used, delivery_used, session_used, attempt, first_busy = 2, 0, 0, 0, 0, -1, None
         while True:
             attempt += 1
             busy = isinstance(last_exc, MuseServiceBusyError)
             region_hit = _is_region_restricted_error(last_exc)
             slide_hit = isinstance(last_exc, MuseSlideVideoError)
+            short_hit = isinstance(last_exc, MuseShortVideoError)
             quota7d_hit = _is_video_quota_7d_error(last_exc)
+            session_hit = _is_session_unavailable_error(last_exc)
             quota_hit = (isinstance(last_exc, MuseQuotaExhaustedError)
-                         or region_hit or slide_hit or quota7d_hit)
+                         or region_hit or slide_hit or quota7d_hit or short_hit)
             delivery_hit = isinstance(last_exc, MuseDeliveryError)
             if busy:
                 first_busy = first_busy or last_exc
@@ -1630,6 +1676,12 @@ def _run_generation_locked(prompt: str, kind: str, timeout: int,
             if delivery_hit and not account_id and delivery_used < DELIVERY_RETRIES:
                 delivery_used += 1
                 attempt_limit += 1
+            # Workspace tidak teralokasi bisa menimpa mayoritas pool; preflight
+            # murah, jadi terus ganti akun (yang bermasalah ditandai & dilewati)
+            # sampai ketemu akun sehat, jangan berhenti di 2 attempt.
+            if session_hit and not account_id and session_used < 24:
+                session_used += 1
+                attempt_limit += 1
             if attempt >= attempt_limit:
                 break
             if cancelled():
@@ -1640,7 +1692,7 @@ def _run_generation_locked(prompt: str, kind: str, timeout: int,
                 if last_exc is not None:
                     break
                 raise MuseGenerationError("生成时限已到（不含排队时间），已停止等待")
-            if (quota_hit or delivery_hit) and deadline - time.monotonic() < 60:
+            if (quota_hit or delivery_hit or session_hit) and deadline - time.monotonic() < 60:
                 break
             if busy:
                 if deadline - time.monotonic() < BUSY_RETRY_DELAY + BUSY_RETRY_MIN_REMAINING:
@@ -1677,10 +1729,14 @@ def _run_generation_locked(prompt: str, kind: str, timeout: int,
                 elif delivery_hit:
                     log.info("【送达换号】原账号 %s 未确认送达，已切换新账号 %s（优先避开同代理出口）继续生成",
                              old_id, cur_acc["id"])
+                elif session_hit:
+                    log.info("【Workspace unavailable】akun %s crash / tidak punya workspace, pindah ke akun %s",
+                             old_id, cur_acc["id"])
             _generation_callback(on_account, cur_acc["id"], attempt + 1)
             try:
                 _bind_account_proxy(cur_acc)
-                refreshed = _renew_and_persist(cur_acc["id"], wake_vm=True, force=(attempt > 0))
+                refreshed = _renew_and_persist(cur_acc["id"], wake_vm=True, force=True,
+                                               raise_unavailable=True)
                 if refreshed:
                     cur_acc = refreshed
                 engine.start()
@@ -1714,6 +1770,20 @@ def _run_generation_locked(prompt: str, kind: str, timeout: int,
                             f"(skor gerak {motion.get('median_mad')}, "
                             f"frame identik {motion.get('identical_frac')}), "
                             "diduga akun kena batasan region")
+                if kind == "video" and os.environ.get("MUSE2API_DURATION_QC", "1") != "0":
+                    m = re.search(r"durasi tepat (\d+) detik", prompt or "")
+                    if m:
+                        qc_path = res.get("path") or os.path.join(
+                            CFG.media_dir, res.get("filename") or "")
+                        dq = video_qc.duration_qc(qc_path, int(m.group(1)))
+                        res["duration_qc"] = dq
+                        log.info("【QC durasi】akun %s diminta=%ss hasil=%ss kependekan=%s",
+                                 cur_acc["id"], dq.get("requested"),
+                                 dq.get("actual"), dq.get("too_short"))
+                        if dq.get("too_short"):
+                            raise MuseShortVideoError(
+                                f"Hasil video cuma {dq.get('actual'):.0f} detik, "
+                                f"padahal diminta {dq.get('requested')} detik")
                 store.mark(cur_acc["id"], True, "")
                 if kind == "video":
                     store.record_video_success(cur_acc["id"])
@@ -1749,6 +1819,10 @@ def _record_generation_failure(cur_acc: dict, exc: Exception, kind: str = "video
         store.touch_keepalive(cur_acc["id"], None, f"代理异常: {str(exc)[:160]}")
         engine.close_current_page()
         return exc
+    if _is_session_unavailable_error(exc):
+        store.mark_session_unavailable(cur_acc["id"])
+        engine.close_current_page()
+        return exc
     if _is_region_restricted_error(exc):
         msg = f"[REGION_RESTRICTED] {str(exc)[:180]}"
         store.mark_region_blocked(cur_acc["id"], str(exc)[:200])
@@ -1766,6 +1840,15 @@ def _record_generation_failure(cur_acc: dict, exc: Exception, kind: str = "video
         if kind == "video":
             store.mark_video_cooldown(cur_acc["id"], msg, mode="quota")
         store.mark(cur_acc["id"], True, msg)
+        try:
+            engine.reset_thread()
+        except Exception:
+            pass
+        return exc
+    if isinstance(exc, MuseShortVideoError):
+        # Kependekan bukan salah akun (bukan blokir region): jangan tandai
+        # saran hapus/cooldown, cukup reset thread dan retry akun lain.
+        store.mark(cur_acc["id"], True, "")
         try:
             engine.reset_thread()
         except Exception:
@@ -2126,6 +2209,7 @@ async def create_video(req: VideoRequest, request: Request, _=Depends(auth)):
             vurl = media_url(res["filename"])
             store.update_task(tid, status="completed", progress=100, account=acc_id,
                               motion_qc=res.get("motion_qc"),
+                              duration_qc=res.get("duration_qc"),
                               **timing.finish(),
                               url=vurl,
                               video={"url": vurl},

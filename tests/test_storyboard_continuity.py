@@ -52,16 +52,35 @@ with tempfile.TemporaryDirectory() as home:
     print("PASS: paket kontinuitas lengkap ikut terkirim ke akun mana pun")
 
     # Non-first-frame check: auto_refs / ref_images di mode 'new' wajib pakai @Image1
-    # agar build_video_prompt tidak memaksa frame awal detik ke-0.
+    # & reference_mode='character' agar build_video_prompt tidak memaksa frame awal detik ke-0.
     ref_jpg = os.path.join(home, "char.jpg")
     with open(ref_jpg, "wb") as f:
         f.write(b"\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00\xff\xd9")
     sb_ref = dict(sb, ref_images=[ref_jpg], visual_style="3d", video_style="Film sinematik realistis")
     p2 = storyboard.build_episode_payload(sb_ref, 2)
     assert "@Image1" in p2["prompt"], p2["prompt"]
+    assert p2.get("reference_mode") == "character", p2
     assert "photorealistic" in p2["prompt"].lower() and "3d cgi" not in p2["prompt"].lower(), p2["prompt"]
     api_prompt = app.build_video_prompt(app.VideoRequest(**p2))
-    assert "JANGAN paksa referensi menjadi frame awal" in api_prompt, api_prompt
-    assert "sebagai frame pertama" not in api_prompt, api_prompt
-    print("PASS: mode new pakai @Image1 (tidak mengunci first frame) & video_style realistis sinkron")
+    assert "JANGAN jadikan gambar referensi mana pun sebagai frame pertama" in api_prompt, api_prompt
+    assert "gambar pertama sebagai frame awal" not in api_prompt, api_prompt
+    # Scene Baru langsung via VideoRequest.reference_mode="character" vs default (frame pertama)
+    p = app.build_video_prompt(
+        app.VideoRequest(
+            prompt="@Image1 scene baru",
+            images=["a", "b"],
+            reference_mode="character",
+            aspect_ratio="9:16",
+            duration=10,
+        ),
+        ["image", "image"],
+    )
+    assert "JANGAN jadikan gambar referensi mana pun sebagai frame pertama" in p
+    assert "gambar pertama sebagai frame awal" not in p
+    p_def = app.build_video_prompt(
+        app.VideoRequest(prompt="x", images=["a"], aspect_ratio="9:16", duration=10),
+        ["image"],
+    )
+    assert "frame pertama" in p_def
+    print("PASS: mode new pakai @Image1 + reference_mode=character & video_style realistis sinkron")
 print("ALL PASS")

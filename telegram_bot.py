@@ -2330,6 +2330,7 @@ _TRANS_LABELS = {
 def _sb_opts_for(chat_id: int) -> dict:
     o = _session_state(chat_id)["sb_opts"]
     o.setdefault("visual_style", "")
+    o.setdefault("story_visual", "")
     return o
 
 
@@ -2347,12 +2348,20 @@ def _sb_style_rows(prefix: str, active_key: str) -> list[list[dict]]:
 
 _SB_VIDEO_STYLES = [
     "", "Film sinematik realistis", "Live action drama TV",
+    "Story telling narasi (suara pencerita + visual ilustrasi)",
     "Animasi 3D", "Anime Jepang", "Kartun 2D",
     "Stop motion / claymation", "Motion comic / komik bergerak",
     "Dokumenter", "Vlog POV", "Found footage horor",
     "Iklan produk", "Video musik", "Berita / reportase",
     "Miniatur / diorama", "Wayang / animasi tradisional Indonesia",
     "Retro / vintage film lama",
+]
+_SB_STORY_VISUALS = [
+    "", "Realistis sinematik", "Animasi 3D", "Kartun 2D",
+    "Anime Jepang", "Motion comic / komik bergerak",
+    "Stop motion / claymation", "Wayang / animasi tradisional Indonesia",
+    "Miniatur / diorama", "Retro / vintage film lama",
+    "Lukisan / ilustrasi cat air",
 ]
 _SB_GENRES = [
     "", "Komedi", "Drama", "Horor", "Aksi", "Romantis", "Fantasi",
@@ -2365,6 +2374,8 @@ def _sb_ai_panel_content(chat_id: int) -> tuple[str, dict]:
     o = _sb_opts_for(chat_id)
     vstyle = o.get("visual_style", "")
     style_lbl = _VIDEO_STYLE_MAP.get(vstyle, ("Auto (Bebas)", "", ""))[0]
+    is_story = "story telling" in str(o.get("video_style") or "").lower()
+    svis_lbl = o.get("story_visual") or "Bebas (sesuai cerita)"
     n_row = [{"text": f"{'✅ ' if o['num_episodes'] == n else ''}{n} Ep", "callback_data": f"sbopt:num:{n}"} for n in (3, 4, 5, 6)]
     d_row = [{"text": f"{'✅ ' if o['duration'] == d else ''}{d}d", "callback_data": f"sbopt:dur:{d}"} for d in (6, 10, 15, 20, 30)]
     r_row = [{"text": f"{'✅ ' if o['aspect_ratio'] == r else ''}{r}", "callback_data": f"sbopt:ar:{r}"} for r in ("9:16", "16:9", "1:1")]
@@ -2375,22 +2386,24 @@ def _sb_ai_panel_content(chat_id: int) -> tuple[str, dict]:
         f"• Rasio Video: <b>{o['aspect_ratio']}</b>\n"
         f"• Gaya Visual: <b>{style_lbl}</b>\n"
         f"• Jenis Video: <b>{html.escape(o.get('video_style') or 'Bebas — AI menentukan')}</b>\n"
-        f"• Genre Cerita: <b>{html.escape(o.get('genre') or 'Bebas — AI menentukan')}</b>\n\n"
+        + (f"• Visual Ilustrasi Story: <b>{html.escape(svis_lbl)}</b>\n" if is_story else "")
+        + f"• Genre Cerita: <b>{html.escape(o.get('genre') or 'Bebas — AI menentukan')}</b>\n\n"
         "Pilih pengaturan di bawah, lalu kirimkan <b>ide / premis cerita</b> atau <b>file <code>.txt</code> / <code>.md</code> / <code>.pdf</code> bebas</b> (boleh sertakan <b>foto karakter</b> di pesan yang sama):"
     )
-    markup = {
-        "inline_keyboard": [
-            n_row,
-            d_row,
-            r_row,
-            *_sb_style_rows("sbopt", vstyle),
-            [
-                {"text": "🎨 Ganti Jenis Video", "callback_data": "sbopt:style:next"},
-                {"text": "🎭 Ganti Genre", "callback_data": "sbopt:genre:next"},
-            ],
-            [{"text": "❌ Batal", "callback_data": "act:sb_menu"}],
-        ]
-    }
+    rows = [
+        n_row,
+        d_row,
+        r_row,
+        *_sb_style_rows("sbopt", vstyle),
+        [
+            {"text": "🎨 Ganti Jenis Video", "callback_data": "sbopt:style:next"},
+            {"text": "🎭 Ganti Genre", "callback_data": "sbopt:genre:next"},
+        ],
+    ]
+    if is_story:
+        rows.append([{"text": f"🖼 Visual Story Telling: {svis_lbl[:22]}", "callback_data": "sbopt:svis:next"}])
+    rows.append([{"text": "❌ Batal", "callback_data": "act:sb_menu"}])
+    markup = {"inline_keyboard": rows}
     return text, markup
 
 
@@ -4237,7 +4250,10 @@ def _dispatch_callback(chat_id: int, msg_id: int | None, data: str):
             o["aspect_ratio"] = val
         elif key == "vstyle":
             o["visual_style"] = val
-            if o.get("video_style") and storyboard.detect_visual_style_key(o["video_style"]) != val:
+            if "story telling" in str(o.get("video_style") or "").lower():
+                if o.get("story_visual") and storyboard.detect_visual_style_key(o["story_visual"]) != val:
+                    o["story_visual"] = ""
+            elif o.get("video_style") and storyboard.detect_visual_style_key(o["video_style"]) != val:
                 o["video_style"] = ""
         elif key == "style":
             cur = o.get("video_style") or ""
@@ -4246,7 +4262,18 @@ def _dispatch_callback(chat_id: int, msg_id: int | None, data: str):
                 if cur in _SB_VIDEO_STYLES else 1
             ]
             o["video_style"] = nxt_style
-            o["visual_style"] = storyboard.detect_visual_style_key(nxt_style) if nxt_style else ""
+            if "story telling" in nxt_style.lower() and o.get("story_visual"):
+                o["visual_style"] = storyboard.detect_visual_style_key(o["story_visual"])
+            else:
+                o["visual_style"] = storyboard.detect_visual_style_key(nxt_style) if nxt_style else ""
+        elif key == "svis":
+            cur_sv = o.get("story_visual") or ""
+            nxt_sv = _SB_STORY_VISUALS[
+                (_SB_STORY_VISUALS.index(cur_sv) + 1) % len(_SB_STORY_VISUALS)
+                if cur_sv in _SB_STORY_VISUALS else 1
+            ]
+            o["story_visual"] = nxt_sv
+            o["visual_style"] = storyboard.detect_visual_style_key(nxt_sv) if nxt_sv else ""
         elif key == "genre":
             cur = o.get("genre") or ""
             o["genre"] = _SB_GENRES[
@@ -5108,6 +5135,9 @@ def _dispatch_message(msg: dict, chat_id: int, user_id: int | None, msg_id: int 
             reply_to=msg_id,
         )
         try:
+            v_style_arg = o.get("video_style") or ""
+            if "story telling" in v_style_arg.lower() and o.get("story_visual"):
+                v_style_arg = f"{v_style_arg} — Visual ilustrasi: {o['story_visual']}"
             if use_txt_ai:
                 sb = storyboard.analyze_txt_storyboard(
                     API_BASE,
@@ -5118,7 +5148,7 @@ def _dispatch_message(msg: dict, chat_id: int, user_id: int | None, msg_id: int 
                     timeout=CFG.chat_timeout + 60,
                     owner_id=_sid(chat_id),
                     visual_style=o.get("visual_style", ""),
-                    video_style=o.get("video_style") or "",
+                    video_style=v_style_arg,
                     genre=o.get("genre") or "",
                 )
             else:
@@ -5132,7 +5162,7 @@ def _dispatch_message(msg: dict, chat_id: int, user_id: int | None, msg_id: int 
                     timeout=CFG.chat_timeout + 30,
                     owner_id=_sid(chat_id),
                     visual_style=o.get("visual_style", ""),
-                    video_style=o.get("video_style") or "",
+                    video_style=v_style_arg,
                     genre=o.get("genre") or "",
                 )
             if image_url and "," in image_url:
