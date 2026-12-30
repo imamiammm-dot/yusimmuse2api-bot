@@ -6,6 +6,7 @@ import argparse
 from concurrent.futures import ThreadPoolExecutor
 import json
 import os
+import pwd
 import re
 import select
 import signal
@@ -334,7 +335,13 @@ def main():
     ap = argparse.ArgumentParser(description="Multi-VPN Proxy worker")
     ap.add_argument("--serve", help="Bind host:port for HTTP CONNECT proxy")
     ap.add_argument("--pidfile", default="")
+    ap.add_argument("--drop-user", default="")
     args = ap.parse_args()
+    if args.drop_user and os.geteuid() == 0:
+        pw = pwd.getpwnam(args.drop_user)
+        os.initgroups(pw.pw_name, pw.pw_gid)
+        os.setgid(pw.pw_gid)
+        os.setuid(pw.pw_uid)
     if args.serve:
         serve_proxy(args.serve, pidfile=args.pidfile)
 

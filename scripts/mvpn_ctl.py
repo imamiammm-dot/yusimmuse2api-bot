@@ -237,12 +237,11 @@ def _start_slot(slot: int, prof: str) -> dict:
     proc = subprocess.Popen(
         [
             "/usr/sbin/ip", "netns", "exec", ns,
-            PYTHON_BIN, POOL_SCRIPT, "--serve", f"{n_ip}:{PROXY_PORT}",
+            PYTHON_BIN, POOL_SCRIPT, "--serve", f"{n_ip}:{PROXY_PORT}", "--drop-user", "imam",
         ],
         stdout=proxy_log,
         stderr=subprocess.STDOUT,
         start_new_session=True,
-        user="imam",
     )
     proxy_log.close()
     with open(proxy_pid, "w", encoding="utf-8") as pf:
