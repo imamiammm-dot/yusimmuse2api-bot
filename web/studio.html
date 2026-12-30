@@ -34,21 +34,21 @@
   --shadow:0 20px 50px rgba(0,0,0,0.45);
 }
 *{box-sizing:border-box}
-html,body{margin:0;padding:0;min-height:100%;background:var(--bg);color:var(--text);font-family:'Plus Jakarta Sans',system-ui,-apple-system,Segoe UI,Roboto,sans-serif;-webkit-font-smoothing:antialiased}
-body::before,body::after{
-  content:"";position:fixed;inset:auto;pointer-events:none;z-index:0;border-radius:50%;filter:blur(110px);opacity:.26;
-}
-body::before{width:540px;height:540px;top:-160px;left:-140px;background:radial-gradient(circle,#6366f1,transparent 70%)}
-body::after{width:520px;height:520px;bottom:-180px;right:-140px;background:radial-gradient(circle,#ec4899,transparent 70%)}
-.mesh-cyan{position:fixed;top:35%;left:55%;width:420px;height:420px;border-radius:50%;background:radial-gradient(circle,#06b6d4,transparent 70%);filter:blur(120px);opacity:.12;pointer-events:none;z-index:0}
+html{margin:0;padding:0;overflow-x:clip;-webkit-text-size-adjust:100%;text-size-adjust:100%}
+body{margin:0;padding:0;min-height:100%;overflow-x:clip;background:var(--bg);color:var(--text);font-family:'Plus Jakarta Sans',system-ui,-apple-system,Segoe UI,Roboto,sans-serif;-webkit-font-smoothing:antialiased}
+.bg-orbs{position:fixed;inset:0;overflow:hidden;pointer-events:none;z-index:0}
+.orb{position:absolute;border-radius:50%;filter:blur(110px);opacity:.26}
+.orb-1{width:520px;height:520px;top:-160px;left:-140px;background:radial-gradient(circle,#6366f1,transparent 70%)}
+.orb-2{width:500px;height:500px;bottom:-180px;right:-140px;background:radial-gradient(circle,#ec4899,transparent 70%)}
+.orb-3{width:400px;height:400px;top:35%;left:55%;opacity:.12;background:radial-gradient(circle,#06b6d4,transparent 70%)}
 
-.wrap{position:relative;z-index:1;max-width:1280px;margin:0 auto;padding:0 20px 72px}
+.wrap{position:relative;z-index:1;max-width:1280px;width:100%;margin:0 auto;padding:0 20px 72px;overflow-x:clip}
 
 /* Topbar */
 header{
-  position:sticky;top:0;z-index:30;
+  position:sticky;top:0;z-index:30;overflow-x:clip;
   backdrop-filter:blur(20px);-webkit-backdrop-filter:blur(20px);
-  background:rgba(6,8,17,0.72);border-bottom:1px solid var(--line);
+  background:rgba(6,8,17,0.78);border-bottom:1px solid var(--line);
 }
 .topbar{
   max-width:1280px;margin:0 auto;padding:12px 20px;
@@ -75,10 +75,10 @@ header{
 /* Buttons & inputs */
 button,.btn{
   appearance:none;border:none;cursor:pointer;font-family:inherit;font-weight:600;font-size:13.5px;
-  border-radius:12px;padding:10px 16px;color:#fff;
+  border-radius:12px;padding:10px 16px;color:#fff;touch-action:manipulation;
   background:linear-gradient(135deg,#6366f1,#8b5cf6);
   box-shadow:0 8px 22px rgba(99,102,241,0.28);transition:transform .15s,box-shadow .15s,opacity .15s,background .15s;
-  display:inline-flex;align-items:center;justify-content:center;gap:8px;text-decoration:none;
+  display:inline-flex;align-items:center;justify-content:center;gap:8px;text-decoration:none;max-width:100%;
 }
 button:hover,.btn:hover{transform:translateY(-1px);box-shadow:0 12px 28px rgba(99,102,241,0.38)}
 button:active,.btn:active{transform:translateY(0)}
@@ -91,8 +91,8 @@ button.pink{background:linear-gradient(135deg,#ec4899,#8b5cf6);box-shadow:0 8px 
 button.danger{background:rgba(239,68,68,0.16);border:1px solid rgba(239,68,68,0.4);color:#fca5a5;box-shadow:none}
 button.mini,.btn.mini{padding:7px 12px;font-size:12.5px;border-radius:10px}
 
-input[type=text],input[type=password],input[type=number],textarea,select{
-  width:100%;background:rgba(7,10,20,0.85);color:var(--text);
+input[type=text],input[type=password],input[type=number],input[type=file],textarea,select{
+  width:100%;max-width:100%;background:rgba(7,10,20,0.85);color:var(--text);
   border:1px solid var(--line);border-radius:12px;padding:11px 14px;font-family:inherit;font-size:14px;
   outline:none;transition:border-color .15s,box-shadow .15s;
 }
@@ -140,11 +140,13 @@ label.lbl{display:block;font-size:12px;font-weight:700;text-transform:uppercase;
 @keyframes fadeUp{from{opacity:0;transform:translateY(6px)}to{opacity:1;transform:none}}
 
 .grid-2{display:grid;grid-template-columns:1.12fr .88fr;gap:20px;align-items:start}
+.grid-2 > *{min-width:0;max-width:100%}
 @media(max-width:960px){.grid-2{grid-template-columns:1fr}}
 
 .card{
   background:var(--bg-card);border:1px solid var(--line);border-radius:var(--radius);
   padding:22px;backdrop-filter:blur(16px);box-shadow:0 12px 32px rgba(0,0,0,0.32);
+  min-width:0;max-width:100%;overflow:hidden;
 }
 .card h2{margin:0 0 6px;font-size:18px;font-weight:800;letter-spacing:-.01em}
 .sub{font-size:13px;color:var(--muted);margin:0 0 14px;line-height:1.5}
@@ -163,6 +165,8 @@ label.lbl{display:block;font-size:12px;font-weight:700;text-transform:uppercase;
 
 .row-2{display:grid;grid-template-columns:1fr 1fr;gap:12px}
 .row-3{display:grid;grid-template-columns:repeat(3,1fr);gap:10px}
+.row-2 > *,.row-3 > *{min-width:0;max-width:100%}
+select{text-overflow:ellipsis}
 @media(max-width:600px){.row-2,.row-3{grid-template-columns:1fr}}
 
 /* Upload Dropzone */
@@ -193,12 +197,12 @@ label.lbl{display:block;font-size:12px;font-weight:700;text-transform:uppercase;
 .status-msg{margin-top:10px;font-size:13px;color:var(--muted)}
 
 /* Storyboard & Media cards */
-.sb-list,.media-grid{display:grid;gap:14px}
-.sb-list{grid-template-columns:repeat(auto-fill,minmax(280px,1fr))}
-.media-grid{grid-template-columns:repeat(auto-fill,minmax(220px,1fr))}
+.sb-list,.media-grid{display:grid;gap:12px;width:100%;min-width:0}
+.sb-list{grid-template-columns:repeat(auto-fill,minmax(min(260px,100%),1fr))}
+.media-grid{grid-template-columns:repeat(auto-fill,minmax(min(210px,100%),1fr))}
 .sb-card,.m-card{
-  background:rgba(10,14,26,0.76);border:1px solid var(--line);border-radius:15px;padding:15px;
-  transition:border-color .15s,transform .15s;
+  background:rgba(10,14,26,0.76);border:1px solid var(--line);border-radius:15px;padding:14px;
+  transition:border-color .15s,transform .15s;min-width:0;max-width:100%;overflow-wrap:anywhere;
 }
 .sb-card:hover,.m-card:hover{border-color:var(--line-hi);transform:translateY(-2px)}
 .m-thumb{
@@ -213,11 +217,50 @@ label.lbl{display:block;font-size:12px;font-weight:700;text-transform:uppercase;
 .ep-row{
   display:flex;align-items:center;justify-content:space-between;gap:10px;
   padding:11px 13px;border-radius:12px;background:rgba(255,255,255,0.03);border:1px solid var(--line);margin-top:8px;
+  min-width:0;max-width:100%;
 }
+.ep-info{flex:1;min-width:0;overflow-wrap:anywhere}
+.ep-title{font-weight:700;font-size:13.5px;line-height:1.35}
+.ep-desc{
+  font-size:12px;color:var(--muted);margin-top:3px;line-height:1.4;
+  display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;
+}
+.ep-actions{display:flex;gap:6px;flex-shrink:0;flex-wrap:wrap}
 
 .queue-item{
   display:flex;align-items:center;justify-content:space-between;gap:10px;
   padding:9px 12px;border-radius:10px;background:rgba(255,255,255,0.04);border:1px solid var(--line);margin-top:6px;font-size:13px;
+  min-width:0;max-width:100%;
+}
+.queue-item > span{flex:1;min-width:0;overflow-wrap:anywhere}
+
+@media(max-width:640px){
+  .wrap{padding:0 12px 56px}
+  .topbar{padding:10px 14px;gap:10px}
+  .brand-logo{width:36px;height:36px;border-radius:10px}
+  .brand-txt strong{font-size:15px}
+  .brand-txt span{font-size:11px}
+  .top-actions{width:100%;justify-content:space-between;gap:8px}
+  .hero{margin:14px 0;padding:18px;border-radius:18px;gap:14px}
+  .hero h1{font-size:22px}
+  .hero p{font-size:13.5px}
+  .hero-stats{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;width:100%}
+  .stat-box{min-width:0;padding:10px 10px;border-radius:12px;text-align:center}
+  .stat-box b{font-size:17px}
+  .stat-box span{font-size:10.5px}
+  .nav-pills{gap:6px;padding:2px 0 10px;margin-bottom:10px}
+  .tab-btn{padding:9px 13px;font-size:12.5px;border-radius:12px}
+  .card{padding:16px;border-radius:16px}
+  .card h2{font-size:16.5px}
+  .stage{min-height:220px;padding:14px}
+  .sb-list{grid-template-columns:1fr}
+  .ep-row{flex-direction:column;align-items:stretch;gap:9px;padding:12px}
+  .ep-actions{width:100%}
+  .ep-actions button{flex:1}
+  .toast{left:12px;right:12px;bottom:14px;text-align:center}
+}
+@media(max-width:768px){
+  input[type=text],input[type=password],input[type=number],textarea,select{font-size:16px}
 }
 
 /* Modal */
@@ -243,7 +286,7 @@ label.lbl{display:block;font-size:12px;font-weight:700;text-transform:uppercase;
 </style>
 </head>
 <body>
-<div class="mesh-cyan"></div>
+<div class="bg-orbs"><div class="orb orb-1"></div><div class="orb orb-2"></div><div class="orb orb-3"></div></div>
 
 <header>
   <div class="topbar">
@@ -520,12 +563,12 @@ label.lbl{display:block;font-size:12px;font-weight:700;text-transform:uppercase;
       </div>
 
       <div class="card">
-        <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:10px">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:10px">
           <h2 style="margin:0">📚 Daftar &amp; Kontrol Storyboard</h2>
           <button class="ghost mini" onclick="loadStoryboards()">🔄 Muat Ulang</button>
         </div>
         <div id="sbListBox" class="sb-list"></div>
-        <div id="sbDetailBox" style="margin-top:14px"></div>
+        <div id="sbDetailBox" style="margin-top:14px;min-width:0;max-width:100%"></div>
       </div>
     </div>
   </section>
@@ -1032,12 +1075,12 @@ async function loadStoryboards(){
       const eps = s.episodes || [];
       const done = eps.filter(e => e.status === 'done').length;
       return `
-        <div class="sb-card" onclick="openSbDetail('${esc(s.id)}')" style="cursor:pointer;${s.id===currentSbId?'border-color:var(--line-hi)':''}">
-          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px">
-            <strong>${esc(s.title)}</strong>
-            <span class="pill" style="padding:3px 9px;font-size:11.5px">${done}/${eps.length} Ep</span>
+        <div class="sb-card" onclick="openSbDetail('${esc(s.id)}', true)" style="cursor:pointer;${s.id===currentSbId?'border-color:var(--line-hi)':''}">
+          <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:8px;flex-wrap:wrap">
+            <strong style="flex:1;min-width:0;overflow-wrap:anywhere">${esc(s.title)}</strong>
+            <span class="pill" style="padding:3px 9px;font-size:11.5px;flex-shrink:0">${done}/${eps.length} Ep</span>
           </div>
-          <div style="font-size:12px;color:var(--muted);margin-top:6px">${esc(s.duration)}d · ${esc(s.aspect_ratio)} · ${esc(s.style || 'Auto').slice(0,48)}</div>
+          <div style="font-size:12px;color:var(--muted);margin-top:6px;line-height:1.4;overflow-wrap:anywhere">${esc(s.duration)}d · ${esc(s.aspect_ratio)} · ${esc(s.style || 'Auto').slice(0,48)}</div>
         </div>
       `;
     }).join('');
@@ -1050,14 +1093,14 @@ async function loadStoryboards(){
     }
   }catch(e){}
 }
-async function openSbDetail(sbId){
+async function openSbDetail(sbId, scrollMobile=false){
   currentSbId = sbId;
   const sb = await apiFetch('/studio/api/storyboards/' + encodeURIComponent(sbId));
   renderSbDetail(sb);
-  loadStoryboardsSummaryHighlight();
-}
-function loadStoryboardsSummaryHighlight(){
-  // noop light refresh handled next load
+  if(scrollMobile && window.innerWidth <= 960){
+    const d = document.getElementById('sbDetailBox');
+    if(d) d.scrollIntoView({behavior:'smooth', block:'start'});
+  }
 }
 function renderSbDetail(sb){
   const box = document.getElementById('sbDetailBox');
@@ -1075,11 +1118,11 @@ function renderSbDetail(sb){
       <div style="margin-top:10px">
         ${eps.map(e => `
           <div class="ep-row">
-            <div style="flex:1;min-width:0">
-              <div style="font-weight:700;font-size:13.5px">${e.status==='done'?'✅':(e.status==='processing'?'⏳':'🎬')} Ep ${e.num}: ${esc(e.title)}</div>
-              <div style="font-size:12px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(e.prompt)}</div>
+            <div class="ep-info">
+              <div class="ep-title">${e.status==='done'?'✅':(e.status==='processing'?'⏳':'🎬')} Ep ${e.num}: ${esc(e.title)}</div>
+              <div class="ep-desc">${esc(e.prompt)}</div>
             </div>
-            <div style="display:flex;gap:6px;flex-shrink:0">
+            <div class="ep-actions">
               ${e.media_filename ? `<button class="ghost mini" onclick="openMediaPreview('/v1/media/${esc(e.media_filename)}','video','Ep ${e.num}')">▶ Putar</button>` : ''}
               <button class="mini" onclick="renderSbEp('${esc(sb.id)}', ${e.num})">${e.status==='done'?'🔄 Ulang':'🎬 Render'}</button>
             </div>
